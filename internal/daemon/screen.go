@@ -83,9 +83,10 @@ type startupDialog struct {
 // knownStartupDialogs are declined, never accepted: each offer is optional and declining
 // it leaves the agent at its ordinary prompt. Trust and permission dialogs are not listed;
 // they remain the operator's decision (see blocked startup escalation).
+// Specific entries come first: the Code Mode offer also reads "Esc to start without it".
 var knownStartupDialogs = []startupDialog{
-	{name: "optional setup offer", match: []string{"esc to start without it"}, keys: []string{"escape"}},
 	{name: "experimental code mode offer", match: []string{"code mode", "experimental"}, keys: []string{"escape"}},
+	{name: "optional setup offer", match: []string{"esc to start without it"}, keys: []string{"escape"}},
 }
 
 // detectStartupDialog returns the known dialog on screen, if any.
@@ -119,7 +120,9 @@ func looksLikeDialog(screen string) bool {
 	return dialogHints.MatchString(screen)
 }
 
-var backgroundShell = regexp.MustCompile(`(?i)\b\d+\s+(background\s+)?shells?\s+(still\s+)?running\b`)
+// Claude Code shows "· 1 shell still running" after the turn and "1 shell · ↓ to manage"
+// in the footer.
+var backgroundShell = regexp.MustCompile(`(?i)\b\d+\s+(background\s+)?shells?\s+((still\s+)?running\b|·\s*↓\s*to\s+manage)`)
 
 // backgroundShellRunning reports Claude Code's footer for a background shell it started
 // ("1 shell still running"): the agent is idle but waiting on that job.

@@ -21,8 +21,10 @@ func TestScreenParsing(t *testing.T) {
 	if _, ok := detectStartupDialog("Some offer\n Enter to install · Esc to start without it"); !ok {
 		t.Error("start-without dialog not recognized")
 	}
-	if _, ok := detectStartupDialog("Try Code Mode (experimental)?\n ❯ 1. Yes"); !ok {
-		t.Error("code mode offer not recognized")
+	// As rendered by Claude Code 2.1: the offer also reads "Esc to start without it".
+	codeMode := rule + "\n  Code Mode (experimental)\n\n  In Code Mode, Claude works by writing and running JavaScript.\n\n  ❯ No, start without it\n    Yes, turn on Code Mode\n\n  Enter to confirm · Esc to start without it"
+	if d, ok := detectStartupDialog(codeMode); !ok || d.name != "experimental code mode offer" || d.keys[0] != "escape" {
+		t.Errorf("code mode offer: %+v %v", d, ok)
 	}
 	// Text that merely mentions an offer above a live composer is not a dialog.
 	if _, ok := detectStartupDialog("news: experimental Code Mode\n" + rule + "\n> \n" + rule); ok {
@@ -31,7 +33,7 @@ func TestScreenParsing(t *testing.T) {
 	if !looksLikeDialog("Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n Enter to confirm · Esc to exit") || looksLikeDialog(ruled) {
 		t.Error("dialog heuristic")
 	}
-	for s, want := range map[string]bool{"  1 shell still running": true, "2 background shells running · ↓ to manage": true, "a shell is fine": false} {
+	for s, want := range map[string]bool{"  1 shell still running": true, "2 background shells running · ↓ to manage": true, "✻ Worked for 9s · done 3:50 PM · 1 shell still running": true, "  ⏵⏵ auto mode on · 1 shell · ↓ to manage": true, "a shell is fine": false} {
 		if backgroundShellRunning(s) != want {
 			t.Errorf("backgroundShellRunning(%q) != %v", s, want)
 		}

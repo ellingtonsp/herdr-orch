@@ -18,9 +18,13 @@ func (e *Engine) awaitShell(ctx context.Context, pane string) error {
 	defer cancel()
 	var last herdr.ProcessInfo
 	var lastErr error
+	began := time.Now()
 	for {
 		info, err := e.h.ProcessInfo(ctx, pane)
 		if err == nil && info.AvailableShell() {
+			if waited := time.Since(began); waited >= time.Second {
+				e.logf("pane %s: shell available after %s", pane, waited.Round(100*time.Millisecond))
+			}
 			return nil
 		}
 		if herdr.ErrCode(err) == "pane_not_found" {
