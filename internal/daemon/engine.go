@@ -22,6 +22,7 @@ import (
 type Herdr interface {
 	AgentPrompt(ctx context.Context, target, text string) error
 	SendText(ctx context.Context, paneID, text string) error
+	SendKeys(ctx context.Context, paneID string, keys ...string) error
 	PaneGet(ctx context.Context, paneID string) (herdr.Pane, error)
 	AgentGet(ctx context.Context, target string) (herdr.Pane, error)
 	Notify(ctx context.Context, title, body string, urgent bool) error
@@ -44,6 +45,10 @@ type Config struct {
 	// UnobservedAfter is how long a dispatch may go without any observed activity before
 	// the coordinator is told the prompt may not have landed.
 	UnobservedAfter time.Duration
+	// IdleWaitBound is how long an idle worker that is legitimately waiting (an open
+	// `horch ask`, or a background shell still running in its pane) is left alone before
+	// the coordinator is told once.
+	IdleWaitBound time.Duration
 	// BlockedAfter is how long a worker must stay blocked before it is escalated, so a
 	// permission prompt that auto mode or the coordinator clears in seconds pages nobody.
 	BlockedAfter time.Duration
@@ -63,6 +68,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		IdleReportAfter: 3 * time.Minute,
+		IdleWaitBound:   30 * time.Minute,
 		UnobservedAfter: 90 * time.Second,
 		BlockedAfter:    20 * time.Second,
 		UserConfig:      config.Load,
@@ -106,6 +112,15 @@ type Engine struct {
 	promptRetry time.Duration
 	startGrace  time.Duration // extra wait for an agent after herdr's start timeout
 
+	shellWait      time.Duration // bound on waiting for an explicit --pane shell
+	startReady     time.Duration // bound on a started agent reaching its first prompt
+	startPoll      time.Duration // readiness and submit-confirmation poll interval
+	dialogPatience time.Duration // how long an unrecognized startup dialog may persist
+	submitConfirm  time.Duration // bound on a dispatched prompt starting a turn (0 disables)
+
+	asking    map[string]int          // pane → open blocking `horch ask` calls
+	idleWaits map[string]idleWaitNote // dispatch → last legitimate-wait check
+
 	// async runs herdr side effects (notifications, badges) off the engine lock.
 	async func(func())
 }
@@ -135,7 +150,10 @@ func NewEngine(st *store.Store, h Herdr, cfg Config) *Engine {
 		rewatch:     make(chan struct{}, 1),
 		promptRetry: 750 * time.Millisecond,
 		startGrace:  2 * time.Minute,
-		async:       func(f func()) { go f() },
+		shellWait:   15 * time.Second, startReady: 90 * time.Second, startPoll: 250 * time.Millisecond,
+		dialogPatience: 5 * time.Second, submitConfirm: 20 * time.Second,
+		asking: map[string]int{}, idleWaits: map[string]idleWaitNote{},
+		async: func(f func()) { go f() },
 	}
 }
 
@@ -460,8 +478,20 @@ func (e *Engine) evaluateLocked(d store.Dispatch) {
 	}
 	if d.DoneMessageID == "" && d.SawWorking && d.IdleSince > 0 && !d.IdleEscalated &&
 		(status == "idle" || status == "done") && now-d.IdleSince >= e.idleReportAfter(d.RunID).Milliseconds() {
-		_ = e.st.MarkIdleEscalated(d.ID)
 		idleFor := time.Duration(now-d.IdleSince) * time.Millisecond
+		if reason := e.legitimateWaitLocked(d, now); reason != "" {
+			// Waiting on its own ask or background job is not silence. Say so once,
+			// only if the wait outlasts its bound.
+			if idleFor < e.cfg.IdleWaitBound {
+				return
+			}
+			_ = e.st.MarkIdleEscalated(d.ID)
+			e.messageCoordinatorLocked(d.RunID, store.KindEscalation,
+				fmt.Sprintf("worker %s waiting on task %s for %s", d.PaneID, d.TaskID, idleFor.Round(time.Second)),
+				fmt.Sprintf("Dispatch %s (task %s) to %s has been idle for %s waiting on %s, without `horch done`. This is reported once; the dispatch stays open. Read it with `horch worker read --worker %s`.", d.ID, d.TaskID, d.PaneID, idleFor.Round(time.Second), reason, d.PaneID), d.TaskID, "")
+			return
+		}
+		_ = e.st.MarkIdleEscalated(d.ID)
 		body := fmt.Sprintf("Dispatch %s (task %s) to %s has been idle for %s without `horch done`. It may have finished without reporting, be waiting on something, or be between loop iterations. The dispatch stays open; nothing was failed or re-dispatched.\n\nNext: read it, then `horch dispatch nudge --task %s` (asks it to report; %d nudge(s) so far) or `horch dispatch fail --task %s --reason \"...\"`.",
 			d.ID, d.TaskID, d.PaneID, idleFor.Round(time.Second), d.TaskID, d.Nudges, d.TaskID)
 		if tail := e.screenTail(d.PaneID, 30); tail != "" {
@@ -508,6 +538,7 @@ func (e *Engine) screenTail(pane string, n int) string {
 }
 
 func (e *Engine) settleLocked(d store.Dispatch, ok bool, outcome, result string) {
+	delete(e.idleWaits, d.ID)
 	st, err := e.st.Settle(d.ID, ok, outcome, result)
 	if err != nil {
 		e.logf("settle %s: %v", d.ID, err)

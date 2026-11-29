@@ -51,6 +51,12 @@ Event names are inconsistent on the wire — match both spellings:
 | codex | idle | ok | idle → working → idle |
 | claude | `agent_not_ready` (blocked on folder-trust dialog) | first prompt after the dialog was **swallowed** (`agent_prompt_stalled`); retry ok | blocked → idle; working → idle |
 
+- herdr's start result is not proof Claude Code accepts input: its first prompt could be
+  swallowed, and optional startup offers ("Esc to start without it", the experimental Code
+  Mode offer) hold it before the composer appears. `worker start` therefore waits until herdr
+  reports idle and interactive and the composer (a `>`/`❯` line between rules) is on screen
+  and unchanged for two polls, declining known offers with Esc. Dispatch then confirms a
+  working transition and presses Enter if the paste is still in the composer.
 - No agent emitted `done` over the API; a finished turn shows as `working → idle`.
   Settlement therefore keys on `working → idle|done` **plus** the worker's `done` message.
 - `agent_prompt_stalled` does not prove the prompt was lost or delivered. Dispatch records

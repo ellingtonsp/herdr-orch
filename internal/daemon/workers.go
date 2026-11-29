@@ -135,9 +135,10 @@ func (e *Engine) startWorker(ctx context.Context, caller string, a WorkerStartAr
 				return store.Worker{}, refusal("cwd_mismatch", "existing pane cwd differs from --worktree; change the pane directory first")
 			}
 		}
-		info, err := e.h.ProcessInfo(ctx, a.Pane)
-		if err != nil || !info.AvailableShell() {
-			return store.Worker{}, refusal("pane_busy", "pane %s is not an available shell", a.Pane)
+		// A shell that was just created or just finished a long command is briefly
+		// busy; wait (bounded) for it rather than refusing at once.
+		if err := e.awaitShell(ctx, a.Pane); err != nil {
+			return store.Worker{}, err
 		}
 		if a.Cwd == "" && p.Cwd != nil {
 			a.Cwd, err = processRoot(*p.Cwd)
@@ -222,17 +223,39 @@ func (e *Engine) startWorker(ctx context.Context, caller string, a WorkerStartAr
 			}
 		}
 	}
+	closeOwn := func() {
+		if ownPane {
+			cctx, cancel := bg()
+			_ = e.h.PaneClose(cctx, pane.PaneID)
+			cancel()
+		}
+	}
 	blocked := false
 	if startErr != nil {
 		if herdr.ErrCode(startErr) == "agent_not_ready" && strings.Contains(startErr.Error(), "blocked") {
 			blocked = true
 		} else {
-			if ownPane {
-				cctx, cancel := bg()
-				_ = e.h.PaneClose(cctx, pane.PaneID)
-				cancel()
-			}
+			closeOwn()
 			return store.Worker{}, fmt.Errorf("start %s: %w", a.Agent, startErr)
+		}
+	}
+	// herdr's start result is not proof the agent takes input: a startup dialog may hold
+	// it, or (Claude Code) the composer may not accept text yet and would swallow the
+	// first prompt. Return only once it is ready; decline known optional dialogs.
+	if err := e.awaitAgentReady(ctx, pane.PaneID, a.Agent, blocked); err != nil {
+		if errors.Is(err, errStartupBlocked) {
+			blocked = true
+		} else {
+			closeOwn()
+			if _, ok := AsRefusal(err); ok {
+				return store.Worker{}, err
+			}
+			return store.Worker{}, fmt.Errorf("start %s: %w", a.Agent, err)
+		}
+	} else {
+		blocked = false
+		if p, err := e.h.PaneGet(ctx, pane.PaneID); err == nil {
+			ag.AgentStatus = p.AgentStatus
 		}
 	}
 	if a.Cwd != "" {
@@ -843,12 +866,15 @@ func (e *Engine) opWorkerRelease(ctx context.Context, caller string, raw json.Ra
 		if err != nil {
 			return nil, err
 		}
-	} else if !a.Force {
+	}
+	// A shared worktree is kept for the other worker, so its changes are not lost.
+	shared := a.HandOffTo == "" && !a.Force && e.sharesLiveWorktree(w)
+	if a.HandOffTo == "" && !a.Force && !shared {
 		if reasons := worktreeUnsaved(w.Worktree); len(reasons) > 0 {
 			return nil, e.refuseUnsaved(w, "release", reasons)
 		}
 	}
-	res, err := e.closeWorker(ctx, w, store.WorkerReleased, true, closeOptions{Force: a.Force, HandOff: handOffPane, AllowPending: restorePhase == "release_interrupted"})
+	res, err := e.closeWorker(ctx, w, store.WorkerReleased, true, closeOptions{Force: a.Force, HandOff: handOffPane, AllowPending: restorePhase == "release_interrupted", RequireShared: shared})
 	if err == nil {
 		restorePhase = ""
 	}
@@ -920,6 +946,9 @@ type closeOptions struct {
 	Force        bool
 	HandOff      string
 	AllowPending bool
+	// RequireShared refuses unless another live worker still shares the worktree (the
+	// caller skipped the unsaved-work check on that basis).
+	RequireShared bool
 }
 
 func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, archive bool, options ...closeOptions) (CloseResult, error) {
@@ -930,6 +959,7 @@ func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, 
 	e.processMu.Lock()
 	defer e.processMu.Unlock()
 	res := CloseResult{Worker: w}
+	sharedWith := "" // live worker whose worktree this pane shares (pane-scoped cleanup)
 	root, rootErr := processRoot(w.Worktree)
 	if rootErr != nil {
 		return res, refusal("process_scan_failed", "%v", rootErr)
@@ -971,25 +1001,20 @@ func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, 
 				return res, refusal("worktree_in_use", "a worker is starting in %s", r)
 			}
 		}
-		ws, err := e.st.ListWorkers("", true)
+		// Another live worker in the same worktree (an owner and a reviewer tab) keeps
+		// it: close only this pane and its own processes, never the shared scope.
+		other, ok, err := e.sharedWorktreeWorker(w, root)
 		if err != nil {
 			e.mu.Unlock()
 			return res, err
 		}
-		for _, other := range ws {
-			if other.PaneID == w.PaneID {
-				continue
-			}
-			r, err := processRoot(other.Worktree)
-			if err != nil {
-				e.mu.Unlock()
-				return res, err
-			}
-			if r != "" && (insideWorktree(root, r) || insideWorktree(r, root)) {
-				e.mu.Unlock()
-				return res, refusal("worktree_in_use", "worktree overlaps live worker %s (%s)", other.Name, other.PaneID)
-			}
+		if ok {
+			sharedWith = other.PaneID
 		}
+	}
+	if opt.RequireShared && sharedWith == "" {
+		e.mu.Unlock()
+		return res, refusal("worker_changed", "the worker sharing %s was released meanwhile; retry release", w.Worktree)
 	}
 	if e.closing[w.PaneID] {
 		e.mu.Unlock()
@@ -1053,10 +1078,13 @@ func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, 
 	if scanErr != nil {
 		return res, refusal("process_scan_failed", "cannot verify pane processes: %v", scanErr)
 	}
-	if opt.HandOff != "" {
-		targetInfo, err := e.h.ProcessInfo(ctx, opt.HandOff)
+	if keeper := opt.HandOff + sharedWith; keeper != "" {
+		targetInfo, err := e.h.ProcessInfo(ctx, keeper)
+		if err != nil && opt.HandOff == "" && herdr.ErrCode(err) == "pane_not_found" {
+			err = nil // the sharing worker's pane is already gone; nothing of it to protect
+		}
 		if err != nil {
-			return res, refusal("process_scan_failed", "cannot verify hand-off recipient processes: %v", err)
+			return res, refusal("process_scan_failed", "cannot verify processes of worker %s sharing the worktree: %v", keeper, err)
 		}
 		for _, pid := range targetInfo.PIDs() {
 			if _, overlap := paneProcesses[pid]; overlap {
@@ -1105,6 +1133,11 @@ func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, 
 				}
 			}
 			res.Processes = e.cleanProcesses(ctx, root, snapshot, false, func(p ProcessRecord) bool { old, ok := paneProcesses[p.PID]; return ok && old.Started == p.Started })
+		} else if sharedWith != "" {
+			// The worktree stays with the sharing worker. Signal only this pane's
+			// processes and their descendants, never other helpers in the shared cwd.
+			owned := paneDescendants(paneProcesses, snapshot)
+			res.Processes = e.cleanProcesses(ctx, root, snapshot, false, func(p ProcessRecord) bool { old, ok := owned[p.PID]; return ok && old.Started == p.Started })
 		} else {
 			res.Processes, cleanupErr = e.cleanProcessScope(ctx, root, snapshot, false)
 		}
@@ -1165,6 +1198,8 @@ func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, 
 	note := fmt.Sprintf("closed; %d process(es) observed; cleanup verified for eligible worktree processes", len(res.PIDs))
 	if opt.HandOff != "" {
 		note = fmt.Sprintf("closed; %d source process(es) observed; shared helpers handed off to %s", len(res.PIDs), opt.HandOff)
+	} else if sharedWith != "" {
+		note = fmt.Sprintf("closed; %d pane process(es) observed; worktree kept for live worker %s", len(res.PIDs), sharedWith)
 	}
 	if infoErr != nil && closeErr != nil {
 		note = "pane already gone"
@@ -1183,6 +1218,61 @@ func (e *Engine) closeWorker(ctx context.Context, w store.Worker, final string, 
 	e.recomputeWatch()
 	e.notify.broadcast()
 	return res, nil
+}
+
+// sharedWorktreeWorker returns a live worker other than w whose recorded worktree overlaps
+// root. The caller holds e.mu.
+func (e *Engine) sharedWorktreeWorker(w store.Worker, root string) (store.Worker, bool, error) {
+	ws, err := e.st.ListWorkers("", true)
+	if err != nil {
+		return store.Worker{}, false, err
+	}
+	for _, other := range ws {
+		if other.PaneID == w.PaneID || other.State != store.WorkerLive {
+			continue
+		}
+		r, err := processRoot(other.Worktree)
+		if err != nil {
+			return store.Worker{}, false, err
+		}
+		if r != "" && (insideWorktree(root, r) || insideWorktree(r, root)) {
+			return other, true, nil
+		}
+	}
+	return store.Worker{}, false, nil
+}
+
+// sharesLiveWorktree reports whether w's worktree is also used by another live worker.
+func (e *Engine) sharesLiveWorktree(w store.Worker) bool {
+	root, err := processRoot(w.Worktree)
+	if err != nil || root == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok, err := e.sharedWorktreeWorker(w, root)
+	return err == nil && ok
+}
+
+// paneDescendants extends a pane's process identities with their descendants in ps.
+func paneDescendants(pane map[int]ProcessRecord, ps []ProcessRecord) map[int]ProcessRecord {
+	owned := map[int]ProcessRecord{}
+	for pid, p := range pane {
+		owned[pid] = p
+	}
+	for grew := true; grew; {
+		grew = false
+		for _, p := range ps {
+			if _, ok := owned[p.PID]; ok || p.Parent <= 1 {
+				continue
+			}
+			if _, ok := owned[p.Parent]; ok {
+				owned[p.PID] = p
+				grew = true
+			}
+		}
+	}
+	return owned
 }
 
 // waitGone polls until every pid has exited or the timeout passes; it returns survivors.

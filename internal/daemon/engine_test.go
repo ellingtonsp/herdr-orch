@@ -31,10 +31,16 @@ type fakeHerdr struct {
 	notReady       map[string]int // named panes that refuse prompts this many more times
 	startTimeout   bool           // AgentStart reports herdr's timeout but the agent comes up anyway
 	killOnClose    bool
+	keys           map[string][]string
+	screens        map[string]string                // pane screens served by PaneRead (default "transcript")
+	onKeys         func(pane string, keys []string) // runs with f.mu held
 }
 
+// claudeIdleScreen is a Claude Code screen at its empty input prompt.
+const claudeIdleScreen = "transcript\n" + "────────────────────────────────\n" + "> \n" + "────────────────────────────────\n" + "  ? for shortcuts\n"
+
 func newFake() *fakeHerdr {
-	return &fakeHerdr{panes: map[string]*herdr.Pane{}, prompts: map[string][]string{}, typed: map[string][]string{}, pids: map[string][]int{}, named: map[string]bool{}, notReady: map[string]int{}, killOnClose: true}
+	return &fakeHerdr{panes: map[string]*herdr.Pane{}, prompts: map[string][]string{}, typed: map[string][]string{}, pids: map[string][]int{}, named: map[string]bool{}, notReady: map[string]int{}, killOnClose: true, keys: map[string][]string{}, screens: map[string]string{}}
 }
 
 func (f *fakeHerdr) addPane(id, agent, status string, named bool) {
@@ -69,6 +75,16 @@ func (f *fakeHerdr) SendText(_ context.Context, pane, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.typed[pane] = append(f.typed[pane], text)
+	return nil
+}
+
+func (f *fakeHerdr) SendKeys(_ context.Context, pane string, keys ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys[pane] = append(f.keys[pane], keys...)
+	if f.onKeys != nil {
+		f.onKeys(pane, keys)
+	}
 	return nil
 }
 
@@ -132,7 +148,14 @@ func (f *fakeHerdr) PaneClose(_ context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeHerdr) PaneRead(context.Context, string, int) (string, error) { return "transcript", nil }
+func (f *fakeHerdr) PaneRead(_ context.Context, pane string, _ int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.screens[pane]; ok {
+		return s, nil
+	}
+	return "transcript", nil
+}
 
 func (f *fakeHerdr) NewTab(_ context.Context, ws, cwd, label string, _ map[string]string) (herdr.Pane, error) {
 	f.mu.Lock()
@@ -159,6 +182,9 @@ func (f *fakeHerdr) AgentStart(_ context.Context, name, kind, pane string, _ []s
 	f.panes[pane].InteractiveReady = &ready
 	f.panes[pane].AgentStatus = "idle"
 	f.named[pane] = true
+	if _, ok := f.screens[pane]; !ok && kind == "claude" {
+		f.screens[pane] = claudeIdleScreen
+	}
 	if f.startTimeout {
 		return herdr.Pane{}, &herdr.Error{Code: "timeout", Message: "timed out waiting for agent startup"}
 	}
@@ -201,6 +227,8 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(x.e.CloseDeliveries)
 	x.e.promptRetry = time.Millisecond
 	x.e.startGrace = 50 * time.Millisecond
+	x.e.shellWait, x.e.startReady, x.e.startPoll, x.e.dialogPatience = 50*time.Millisecond, 300*time.Millisecond, time.Millisecond, 20*time.Millisecond
+	x.e.submitConfirm = 0 // Submit confirmation scenarios enable it explicitly (readiness_test.go).
 	x.e.async = func(f func()) { x.qmu.Lock(); x.q = append(x.q, f); x.qmu.Unlock() }
 	return x
 }

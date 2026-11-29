@@ -518,6 +518,7 @@ func (e *Engine) opAsk(ctx context.Context, caller string, raw json.RawMessage) 
 	e.mu.Lock()
 	q, err := e.st.InsertMessage(store.Message{RunID: run.ID, From: caller, To: to[0], Kind: store.KindQuestion, Subject: "question", Body: a.Question, TaskID: a.Task})
 	if err == nil {
+		defer e.beginAsk(caller)()
 		e.badgeMail(to[0])
 		if to[0] == "human" {
 			e.async(func() {
@@ -844,7 +845,22 @@ func (e *Engine) dispatchToWithLeases(ctx context.Context, taskID, pane string, 
 		return store.Dispatch{}, err
 	}
 	prompt = buildPrompt(t, d.ID, e.horchCmd(pane))
+	seq := e.workingGeneration(pane)
 	via, sendErr := e.submit(ctx, pane, prompt)
+	if sendErr == nil {
+		// An accepted write is not a started turn: the paste can sit unsubmitted in the
+		// composer. Confirm the agent went to working, pressing Enter if needed.
+		if err := e.confirmSubmitted(ctx, d, seq); err != nil {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			// Like an uncertain transport error: the text may yet be read, so leases stay.
+			if _, ferr := e.st.Fence(d.ID, "prompt not confirmed: "+firstLine(err.Error())); ferr == nil {
+				e.recomputeWatch()
+				e.notify.broadcast()
+			}
+			return store.Dispatch{}, refusal("dispatch_unconfirmed", "task %s was written to %s via %s but the agent did not start: %v", taskID, pane, via, err)
+		}
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()

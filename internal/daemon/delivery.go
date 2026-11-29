@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ellingtonsp/herdr-orch/internal/herdr"
 	"github.com/ellingtonsp/herdr-orch/internal/store"
@@ -149,29 +150,141 @@ func (e *Engine) readyPane(ctx context.Context, pane string) (bool, error) {
 	return true, nil
 }
 
-func (e *Engine) awaitReady(ctx context.Context, m store.Message) error {
+// queueablePane reports a Claude Code agent mid-turn. Claude Code queues text typed and
+// submitted while it works and reads it at its next turn, so a busy Claude pane need not
+// be waited out. Other agents have no such queue and keep idle delivery.
+func (e *Engine) queueablePane(ctx context.Context, pane string) bool {
+	if e.st.WorkerLifecycleHeld(pane) {
+		return false
+	}
+	p, err := e.h.PaneGet(ctx, pane)
+	if err != nil || p.Agent == nil || *p.Agent != "claude" || p.AgentStatus != "working" {
+		return false
+	}
+	return p.InteractiveReady == nil || *p.InteractiveReady
+}
+
+// awaitReady waits for an idle, interactive agent. queue is true when the pane is a busy
+// Claude Code agent instead, to be reached through its queued input.
+func (e *Engine) awaitReady(ctx context.Context, m store.Message) (queue bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, e.deliveryReady)
 	defer cancel()
 	stable := false
 	for {
 		r, err := e.receipt(m.ID)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if picked(r) {
-			return nil
+			return false, nil
 		}
 		ready, err := e.readyPane(ctx, m.To)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if ready && stable {
-			return nil
+			return false, nil
+		}
+		if !ready && e.queueablePane(ctx, m.To) {
+			return true, nil
 		}
 		stable = ready
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
+		case <-time.After(e.deliveryPoll):
+		}
+	}
+}
+
+// queuedText is the single line typed into a busy Claude pane. Line breaks would submit
+// early, and a long paste collapses into a placeholder that hides the marker, so long
+// bodies are cut with a pointer to the mailbox.
+func queuedText(m store.Message, horch string) string {
+	const maxBody = 400
+	body := strings.Join(strings.Fields(m.Body), " ")
+	if len(body) > maxBody {
+		cut := maxBody
+		for cut > 0 && !utf8.RuneStart(body[cut]) {
+			cut--
+		}
+		body = body[:cut] + fmt.Sprintf(" … (truncated; full text: %s inbox)", horch)
+	}
+	parts := []string{fmt.Sprintf("[horch message %s] from %s:", m.ID, m.From)}
+	if s := strings.Join(strings.Fields(m.Subject), " "); s != "" {
+		parts = append(parts, s+" —")
+	}
+	parts = append(parts, body, fmt.Sprintf("(Acknowledge receipt with: %s ack --id %s)", horch, m.ID))
+	return strings.Join(parts, " ")
+}
+
+// deliverQueued types the message into a busy Claude pane and presses Enter, which queues
+// it for the agent's next turn, then confirms the text left the composer and appears in
+// the transcript. It never types twice: a marker already on screen is only confirmed or
+// submitted with Enter.
+func (e *Engine) deliverQueued(ctx context.Context, m store.Message) (bool, string) {
+	marker := "[horch message " + m.ID + "]"
+	locate := func() (inTranscript, inComposer bool, err error) {
+		screen, err := e.h.PaneRead(ctx, m.To, 60)
+		if err != nil {
+			return false, false, err
+		}
+		transcript, composer, ok := splitComposer(screen)
+		if !ok {
+			return strings.Contains(screen, marker), false, nil
+		}
+		return strings.Contains(transcript, marker), strings.Contains(composer, marker), nil
+	}
+	inTranscript, inComposer, err := locate()
+	if err != nil {
+		return false, "cannot inspect busy pane: " + err.Error()
+	}
+	if !inTranscript && !inComposer {
+		attempted, err := e.st.DeliveryAttempt(m.ID)
+		if err != nil || !attempted {
+			return err == nil, "delivery attempt not recorded"
+		}
+		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err = e.h.SendText(sctx, m.To, queuedText(m, e.horchCmd(m.To)))
+		cancel()
+		if err != nil {
+			return false, "queued input error: " + err.Error()
+		}
+		_ = e.st.Delivered(m.ID)
+		e.notify.broadcast()
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.deliveryPickup)
+	defer cancel()
+	enters, seen := 0, 0
+	for {
+		if r, err := e.receipt(m.ID); err != nil || picked(r) {
+			e.notify.broadcast()
+			return err == nil, "receipt lookup failed"
+		}
+		inTranscript, inComposer, err := locate()
+		if err == nil && inTranscript && !inComposer {
+			if e.st.Delivered(m.ID) != nil || e.st.PickedUp(m.ID, "queued_input") != nil {
+				return false, "receipt update failed"
+			}
+			e.notify.broadcast()
+			return true, ""
+		}
+		if err == nil && inComposer {
+			seen++
+			// Allow one poll for the transport's own Enter before pressing it again.
+			if seen >= 2 && enters < 2 {
+				enters, seen = enters+1, 0
+				if err := e.h.SendKeys(ctx, m.To, "enter"); err != nil {
+					return false, "submit queued input: " + err.Error()
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			if inComposer {
+				return false, "queued text left unsubmitted in the composer"
+			}
+			return false, "queued text did not appear in the pane transcript"
 		case <-time.After(e.deliveryPoll):
 		}
 	}
@@ -242,8 +355,17 @@ func (e *Engine) deliverMessage(ctx context.Context, m store.Message) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := e.awaitReady(ctx, m); err != nil {
+		queue, err := e.awaitReady(ctx, m)
+		if err != nil {
 			reason = "agent did not become interactive and idle: " + err.Error()
+			continue
+		}
+		if queue {
+			ok, why := e.deliverQueued(ctx, m)
+			if ok {
+				return
+			}
+			reason = "busy Claude pane: " + why
 			continue
 		}
 		r, err := e.receipt(m.ID)
