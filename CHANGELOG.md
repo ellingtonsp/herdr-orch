@@ -26,7 +26,11 @@
     Code shows a background shell still running, and reported once if that wait outlasts
     30 minutes (`HORCH_IDLE_WAIT_BOUND` in the daemon environment). Background monitors
     count as well as shells, alone or combined ("1 shell, 1 monitor still running"),
-    including the footer form cut off at the pane width.
+    including the footer form cut off at the pane width. Detection parses Claude Code's
+    status and footer lines (below the prompt box, plus the line just above it) into "·"
+    segments instead of matching footer text, so a footer cut at any width after the
+    first job noun ("1 shell · ↓ to m…", "1 monito") still counts, while transcript prose
+    such as "2 shells were used" never does.
 
 - **Queued steering.** `horch send --kind steer` queues a note for a busy worker without
   waiting for idle. With `steering = true` (default off), Claude workers started by
