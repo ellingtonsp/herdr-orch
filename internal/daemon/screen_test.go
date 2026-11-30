@@ -1,6 +1,11 @@
 package daemon
 
-import "testing"
+import (
+	"regexp"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 func TestScreenParsing(t *testing.T) {
 	boxed := "⏺ done\n╭──────────────────────────╮\n│ > [horch dispatch d1 · x │\n╰──────────────────────────╯\n  ? for shortcuts"
@@ -33,31 +38,90 @@ func TestScreenParsing(t *testing.T) {
 	if !looksLikeDialog("Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n Enter to confirm · Esc to exit") || looksLikeDialog(ruled) {
 		t.Error("dialog heuristic")
 	}
-	for s, want := range map[string]bool{
-		"  1 shell still running":                                                  true,
-		"2 background shells running · ↓ to manage":                                true,
-		"✻ Worked for 9s · done 3:50 PM · 1 shell still running":                   true,
-		"  ⏵⏵ auto mode on · 1 shell · ↓ to manage":                                true,
-		"1 monitor still running":                                                  true,
-		"2 shells, 1 monitor still running":                                        true,
-		"1 monitor, 2 shells still running":                                        true,
-		"3 monitors still running":                                                 true,
-		"1 monitor · ↓ to manage":                                                  true,
-		"  ⏵⏵ auto mode on · 2 shells, 1 monitor · ↓ to manage":                    true,
-		"✻ Brewed for 1h 4m 18s · done 5:03 PM · 1 shell, 1 monitor still running": true,
-		"  ⏵⏵ auto mode on · PR #12 · 1 shell, 1 monito":                           true,
-		"  ⏵⏵ auto mode on · PR #12 · 1 shell, 1 monito  \nnext":                   true,
-		"  ⏵⏵ auto mode on · 2 monitors, 1 sh":                                     true,
-		"  ⏵⏵ auto mode on · 1 shell":                                              true,
-		"a shell is fine":                                                          false,
-		"a monitor is fine":                                                        false,
-		"we ran 2 shells and 1 monitor yesterday":                                  false,
-		"  ⏵⏵ auto mode on · 1 shell is fine":                                      false,
-		"the shell still running the build was killed":                             false,
-		"1 monitoring dashboard still running":                                     false,
-	} {
+	for s, want := range backgroundJobCases {
 		if backgroundJobRunning(s) != want {
 			t.Errorf("backgroundJobRunning(%q) != %v", s, want)
+		}
+	}
+}
+
+var backgroundJobCases = map[string]bool{
+	"  1 shell still running":                                                  true,
+	"2 background shells running · ↓ to manage":                                true,
+	"✻ Worked for 9s · done 3:50 PM · 1 shell still running":                   true,
+	"  ⏵⏵ auto mode on · 1 shell · ↓ to manage":                                true,
+	"1 monitor still running":                                                  true,
+	"2 shells, 1 monitor still running":                                        true,
+	"1 monitor, 2 shells still running":                                        true,
+	"3 monitors still running":                                                 true,
+	"1 monitor · ↓ to manage":                                                  true,
+	"  ⏵⏵ auto mode on · 2 shells, 1 monitor · ↓ to manage":                    true,
+	"✻ Brewed for 1h 4m 18s · done 5:03 PM · 1 shell, 1 monitor still running": true,
+	"  ⏵⏵ auto mode on · PR #12 · 1 shell, 1 monito":                           true,
+	"  ⏵⏵ auto mode on · PR #12 · 1 shell, 1 monito  \nnext":                   true,
+	"  ⏵⏵ auto mode on · 2 monitors, 1 sh":                                     true,
+	"  ⏵⏵ auto mode on · 1 shell":                                              true,
+	"a shell is fine":                                                          false,
+	"a monitor is fine":                                                        false,
+	"we ran 2 shells and 1 monitor yesterday":                                  false,
+	"  ⏵⏵ auto mode on · 1 shell is fine":                                      false,
+	"the shell still running the build was killed":                             false,
+	"1 monitoring dashboard still running":                                     false,
+	"  ⏵⏵ auto mode on · PR #123 · 1 shell · ↓ to m…":                          true,
+	"  ⏵⏵ auto mode on · 1 she":                                                false,
+	"  ⏵⏵ auto mode on · 1 monit…":                                             false,
+	"  ⏵⏵ auto mode on · 2 shells were used":                                   false,
+	// Only the status and footer lines count, not the transcript.
+	"2 shells\n1 monitor still running\nwas fine\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on": false,
+	"⏺ 2 shells were used\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on · PR #123":              false,
+	"a\nb\n2 shells\nc\nd\ne": false,
+	"⏺ done\n\n✻ Churned for 15s · 1 shell still running\n\n" + rule + "\n❯ \n" + rule: true,
+}
+
+// footerFixtures are known status and footer lines that report background jobs.
+func footerFixtures() []string {
+	lines := []string{
+		"  ⏵⏵ auto mode on · PR #123 · 1 shell · ↓ to manage",
+		"✻ Churned for 15s · done 5:08 PM · 1 shell, 1 monitor still running",
+		"  ⏵⏵ auto mode on · PR #123 · 1 shell, 1 monitor · ↓ to manage",
+	}
+	for s, want := range backgroundJobCases {
+		if want && !strings.Contains(s, "\n") {
+			lines = append(lines, s)
+		}
+	}
+	return lines
+}
+
+// minNoun ends where the first job noun reaches "shell" or "monito".
+var minNoun = regexp.MustCompile(`\d+ (?:background )?(?:shell|monito)`)
+
+// A footer cut at any width still reports its jobs once the first noun reads "shell" or
+// "monito", with or without Claude Code's ellipsis, and wherever the line sits in the
+// status region; cut before that, it reports none.
+func TestBackgroundJobTruncation(t *testing.T) {
+	box := rule + "\n❯ \n" + rule
+	for _, line := range footerFixtures() {
+		loc := minNoun.FindStringIndex(line)
+		if loc == nil {
+			t.Fatalf("fixture %q has no job noun", line)
+		}
+		for k := 0; k <= len(line); k++ {
+			if k < len(line) && !utf8.RuneStart(line[k]) {
+				continue
+			}
+			cut := line[:k]
+			want := k >= loc[1]
+			for _, screen := range []string{
+				cut,
+				cut + "…",
+				"⏺ 2 shells were used\n" + box + "\n" + cut,
+				"⏺ done\n\n" + cut + "\n\n" + box + "\n  ⏵⏵ auto mode on",
+			} {
+				if got := backgroundJobRunning(screen); got != want {
+					t.Errorf("cut at %d: backgroundJobRunning(%q) = %v, want %v", k, screen, got, want)
+				}
+			}
 		}
 	}
 }
