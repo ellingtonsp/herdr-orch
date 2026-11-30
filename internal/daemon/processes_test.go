@@ -245,9 +245,9 @@ func TestReleaseSurvivorRetainsLease(t *testing.T) {
 		t.Fatalf("survivor lost lease: %+v %+v", current, leases)
 	}
 }
-func TestCleanupExcludesStartingAndSharedWorktrees(t *testing.T) {
+func TestCleanupExcludesStartingWorktrees(t *testing.T) {
 	x := newHarness(t)
-	r := setupRun(x, "w1:p2")
+	setupRun(x, "w1:p2")
 	root := gitWorktree(t)
 	root, _ = processRoot(root)
 	w, _ := x.st.GetWorker("w1:p2")
@@ -257,15 +257,66 @@ func TestCleanupExcludesStartingAndSharedWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = x.op(coord, "worker.release", WorkerRef{Worker: w.PaneID})
-	wantRefusal(t, err, "worktree_in_use")
-	release()
-	x.st.RegisterWorker(store.Worker{PaneID: "w1:p3", RunID: r.ID, Worktree: root, Name: "other"})
+	defer release()
 	_, err = x.op(coord, "worker.release", WorkerRef{Worker: w.PaneID})
 	wantRefusal(t, err, "worktree_in_use")
 	if len(x.h.closed) != 0 {
-		t.Fatal("closed shared worktree")
+		t.Fatal("closed a worktree that a worker is starting in")
 	}
+}
+
+// Failure 5: an owner and a reviewer in different panes of one worktree could not be
+// released while the other lived (worktree_in_use both ways). Releasing either now stops
+// only that pane's processes and keeps the worktree, with its unsaved work, for the other.
+func TestReliabilityReleaseSharedWorktreeStopsOnlyThatPane(t *testing.T) {
+	x := newHarness(t)
+	setupRun(x, "w1:owner", "w1:reviewer")
+	root := gitWorktree(t)
+	root, _ = processRoot(root)
+	if err := os.WriteFile(filepath.Join(root, "wip.txt"), []byte("uncommitted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, pane := range []string{"w1:owner", "w1:reviewer"} {
+		w, _ := x.st.GetWorker(pane)
+		w.Worktree = root
+		x.st.RegisterWorker(w)
+	}
+	x.h.pids["w1:reviewer"] = []int{100001}
+	x.h.pids["w1:owner"] = []int{100002}
+	x.h.killOnClose = false
+	me := os.Geteuid()
+	f := &fakeProcesses{ps: []ProcessRecord{
+		{UID: me, UIDKnown: true, PID: 100001, Parent: 99, Started: "1", Cwd: root, Command: "reviewer-agent"},
+		{UID: me, UIDKnown: true, PID: 100005, Parent: 100001, Started: "5", Cwd: root, Command: "reviewer-test-runner"},
+		{UID: me, UIDKnown: true, PID: 100002, Parent: 99, Started: "2", Cwd: root, Command: "owner-agent"},
+		{UID: me, UIDKnown: true, PID: 100003, Parent: 100002, Started: "3", Cwd: root, Command: "owner-dev-server"},
+	}}
+	x.e.processes = f
+	x.e.processGrace = time.Millisecond
+
+	var res CloseResult
+	x.mustOp(coord, "worker.release", WorkerRef{Worker: "w1:reviewer"}, &res)
+	if res.Worker.State != store.WorkerReleased || len(x.h.closed) != 1 || x.h.closed[0] != "w1:reviewer" {
+		t.Fatalf("release %+v closed %v", res.Worker, x.h.closed)
+	}
+	for _, pid := range f.signalled {
+		if pid != 100001 && pid != 100005 {
+			t.Fatalf("signalled %d outside the released pane: %v", pid, f.signalled)
+		}
+	}
+	if len(f.ps) != 2 || f.ps[0].PID != 100002 || f.ps[1].PID != 100003 {
+		t.Fatalf("owner processes not kept: %+v", f.ps)
+	}
+	if _, err := os.Stat(filepath.Join(root, "wip.txt")); err != nil {
+		t.Fatalf("shared worktree changed: %v", err)
+	}
+	owner, _ := x.st.GetWorker("w1:owner")
+	if owner.State != store.WorkerLive {
+		t.Fatalf("owner %+v", owner)
+	}
+	// The owner is now alone: its unsaved work is protected as before.
+	_, err := x.op(coord, "worker.release", WorkerRef{Worker: "w1:owner"})
+	wantRefusal(t, err, "unsaved_work")
 }
 func TestClosingBlocksRegistrationAndStartupReservation(t *testing.T) {
 	x := newHarness(t)

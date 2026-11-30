@@ -1,8 +1,15 @@
 # Message delivery and acknowledgement
 
 `horch send` stores the message before attempting terminal delivery. Pane recipients get a
-background delivery job, serialized per pane. A busy worker can finish its current turn;
-startup hooks, unknown status and blocked dialogs are not input-ready states. The job waits
+background delivery job, serialized per pane. A busy Claude Code agent (status `working`,
+`interactive_ready` not false) is not waited out: Claude Code queues text submitted while it
+works and reads it at its next turn. The job types the message as a single line (line breaks
+would submit early; bodies over 400 bytes are cut with a pointer to `horch inbox`) and presses
+Enter. It then reads the pane: the `[horch message ID]` marker above the composer confirms
+pickup (`picked_up`, via `queued_input`); the marker still in the composer gets Enter again
+(at most twice); a marker already on screen is never typed again. Other busy agents have no
+input queue and can finish their current turn; startup hooks, unknown status and blocked
+dialogs are not input-ready states. The job waits
 up to two minutes per attempt for two consecutive idle/done readiness observations, 500 ms
 apart. Worker restart/release reservations also block terminal delivery; lifecycle activity
 is not pickup evidence. Where herdr exposes `interactive_ready`, it must not be false.

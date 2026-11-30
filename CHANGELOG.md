@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Dispatch reliability.** Six recurring failures are now handled deterministically:
+  - Sends to a busy Claude Code pane no longer time out waiting for idle. The message is
+    typed as one line into Claude's input queue (long bodies point at `horch inbox`),
+    Enter is pressed again if the text stays in the composer, and pickup is confirmed when
+    the marker appears in the transcript (`picked_up` via `queued_input`). Other agents
+    keep idle delivery.
+  - `horch worker start` returns only when the agent is ready for its first prompt: herdr
+    reports it idle and interactive and, for Claude Code, the composer is on screen and has
+    settled. Priming new workers with a throwaway prompt or a stray Enter is no longer
+    needed. `horch dispatch` confirms the prompt started a turn, pressing Enter (at most
+    twice) when the paste sits unsubmitted; otherwise it refuses `dispatch_unconfirmed` and
+    fences the dispatch (leases kept, as for an uncertain write).
+  - Known optional Claude Code startup dialogs ("Esc to start without it", the experimental
+    Code Mode offer) are declined with Esc. An unrecognized dialog refuses
+    `startup_dialog` with the screen; trust prompts are still left to the operator.
+  - `worker start --pane` waits up to 15s for a busy or just-created shell, then refuses
+    `pane_busy` naming the foreground command.
+  - Releasing (or stopping) a worker whose worktree another live worker shares stops only
+    that pane's processes and their descendants and keeps the worktree, including its
+    uncommitted work; the remaining worker's release keeps every existing check.
+  - Idle escalations are suppressed while the worker has an open `horch ask` or Claude
+    Code shows a background shell still running, and reported once if that wait outlasts
+    30 minutes (`HORCH_IDLE_WAIT_BOUND` in the daemon environment).
+
 - **Queued steering.** `horch send --kind steer` queues a note for a busy worker without
   waiting for idle. With `steering = true` (default off), Claude workers started by
   `horch worker start` run `horch hook claude-steer` on `PostToolUse` and `UserPromptSubmit`,

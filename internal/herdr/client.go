@@ -227,6 +227,11 @@ func (c *Client) SendText(ctx context.Context, paneID, text string) error {
 	return c.Call(ctx, "pane.send_keys", map[string]any{"pane_id": paneID, "keys": []string{"enter"}}, nil)
 }
 
+// SendKeys presses keys (herdr key names such as "enter" or "escape") in a pane.
+func (c *Client) SendKeys(ctx context.Context, paneID string, keys ...string) error {
+	return c.Call(ctx, "pane.send_keys", map[string]any{"pane_id": paneID, "keys": keys}, nil)
+}
+
 // SubmitPending retries only Enter, retaining the existing collapsed paste.
 func (c *Client) SubmitPending(ctx context.Context, paneID string) error {
 	p, err := c.PaneGet(ctx, paneID)

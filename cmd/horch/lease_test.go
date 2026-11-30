@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ellingtonsp/herdr-orch/internal/client"
@@ -60,17 +61,27 @@ func TestLeaseCLIAndAdmissionFlags(t *testing.T) {
 	}
 }
 
-type leaseCLIHerdr struct{ nopHerdr }
+// leaseCLIHerdr is an idle agent that starts working once prompted, as dispatch requires.
+type leaseCLIHerdr struct {
+	nopHerdr
+	prompted *sync.Map
+}
 
 func (leaseCLIHerdr) PaneRead(context.Context, string, int) (string, error) { return "", nil }
 
-func (leaseCLIHerdr) PaneGet(_ context.Context, id string) (herdr.Pane, error) {
+func (h leaseCLIHerdr) PaneGet(_ context.Context, id string) (herdr.Pane, error) {
+	if _, ok := h.prompted.Load(id); ok {
+		return herdr.Pane{PaneID: id, AgentStatus: "working"}, nil
+	}
 	return herdr.Pane{PaneID: id, AgentStatus: "idle"}, nil
 }
-func (leaseCLIHerdr) AgentGet(_ context.Context, id string) (herdr.Pane, error) {
-	return herdr.Pane{PaneID: id, AgentStatus: "idle"}, nil
+func (h leaseCLIHerdr) AgentGet(ctx context.Context, id string) (herdr.Pane, error) {
+	return h.PaneGet(ctx, id)
 }
-func (leaseCLIHerdr) AgentPrompt(context.Context, string, string) error { return nil }
+func (h leaseCLIHerdr) AgentPrompt(_ context.Context, id, _ string) error {
+	h.prompted.Store(id, true)
+	return nil
+}
 func startLeaseCLIDaemon(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -91,7 +102,7 @@ func startLeaseCLIDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := daemon.NewEngine(st, leaseCLIHerdr{}, daemon.DefaultConfig())
+	e := daemon.NewEngine(st, leaseCLIHerdr{prompted: &sync.Map{}}, daemon.DefaultConfig())
 	ln, err := net.Listen("unix", c.Paths.Sock)
 	if err != nil {
 		st.Close()

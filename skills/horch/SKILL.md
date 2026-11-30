@@ -58,7 +58,9 @@ A dispatch settles only when **both** hold:
   for the run's idle-report delay (default 3 min; `horch run update --idle-report 20m`)
   produces one `escalation` to the coordinator per idle episode, with the last lines of its
   screen. The dispatch stays open and nothing is re-dispatched — long loops, CI waits and
-  background jobs look exactly like this. Decide on your next tick:
+  background jobs look exactly like this. A worker waiting on its own open `horch ask`, or
+  with a background shell still running in its pane, is not reported until that wait
+  passes 30 minutes (then once). Decide on your next tick:
   `horch dispatch nudge --task tN` (asks it to report or say what it is waiting on; refused
   while it is working) or `horch dispatch fail --task tN --reason "..."` (counts the attempt).
   A report while the dispatch remains open settles normally. After it closes,
@@ -108,7 +110,7 @@ horch send --to coordinator --kind escalation --body "found a security issue in 
 ```bash
 horch worker start --agent claude|pi|codex --worktree DIR [--name N] [-- agent args]   # shell in worktree workspace
 horch worker start --agent codex --pane w4:p1 --name n1-1 -- --model ID  # existing shell pane,
-                                              # must have a workspace and an available shell
+                                              # must have a workspace; waits up to 15s for its shell
 horch worker register --pane w1:p4            # adopt an agent pane you already have
 horch worker list | show | read --worker N [--lines 200]
 horch worker restart --worker N --unset API_KEY --env PROFILE=alternate
@@ -122,8 +124,16 @@ horch worker retain --worker N [--off]        # keep an idle worker without bein
 `release`/`stop` **refuse** when the worktree has uncommitted changes or commits not on any
 remote (`unsaved_work`) and escalate instead; `--force` overrides. Release never reports
 success while a process from the pane is alive (it escalates to SIGTERM/SIGKILL and reports
-`release_failed` otherwise). A worker stuck at a startup prompt (folder trust) is escalated;
-horch never answers such prompts.
+`release_failed` otherwise). A worker whose worktree another live worker shares (an owner and
+a reviewer) is released alone: only its pane's processes stop and the worktree, with any
+uncommitted work, stays for the other.
+
+`worker start` returns once the agent is ready for its first prompt, so do not prime new
+workers or send a stray Enter. It declines known optional Claude Code startup offers ("Esc to
+start without it", the experimental Code Mode offer) and refuses `startup_dialog` with the
+screen for any other dialog. A worker stuck at a trust prompt (folder trust) is registered and
+escalated; horch never answers such prompts. `dispatch` confirms the agent started working,
+pressing Enter if the prompt sits unsubmitted, and refuses `dispatch_unconfirmed` otherwise.
 
 Restart requests a clean exit, proves the shell is available, applies and verifies repeatable
 `--env KEY=VAL`/`--unset KEY` edits, then reuses the saved agent arguments and re-dispatches the
@@ -246,6 +256,9 @@ or the new workspace's pane to `horch worker start`.
 
 - `horch send --to NAME --body B --wait-pickup [--timeout 5m]` waits for receipt evidence.
   Plain send returns after durable queuing; pane delivery runs in the background.
+- A busy Claude Code pane is reached through its input queue: the message is typed as one
+  line and Enter pressed, and pickup (`queued_input`) is confirmed when it shows in the
+  transcript. Other agents get idle delivery.
 - Delivery waits for an interactive idle agent (up to 2m per attempt), then observes pickup
   for 10s. It retries once, submitting an existing collapsed paste with Enter when detected,
   and escalates `undelivered` to the coordinator if pickup remains unconfirmed. Worker

@@ -64,6 +64,9 @@ func runDaemon() {
 	if d, err := time.ParseDuration(os.Getenv("HORCH_IDLE_REPORT_AFTER")); err == nil {
 		cfg.IdleReportAfter = d
 	}
+	if d, err := time.ParseDuration(os.Getenv("HORCH_IDLE_WAIT_BOUND")); err == nil {
+		cfg.IdleWaitBound = d
+	}
 	if d, err := time.ParseDuration(os.Getenv("HORCH_BLOCKED_AFTER")); err == nil {
 		cfg.BlockedAfter = d
 	}
