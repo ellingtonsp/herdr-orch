@@ -24,7 +24,9 @@
     uncommitted work; the remaining worker's release keeps every existing check.
   - Idle escalations are suppressed while the worker has an open `horch ask` or Claude
     Code shows a background shell still running, and reported once if that wait outlasts
-    30 minutes (`HORCH_IDLE_WAIT_BOUND` in the daemon environment).
+    30 minutes (`HORCH_IDLE_WAIT_BOUND` in the daemon environment). Background monitors
+    count as well as shells, alone or combined ("1 shell, 1 monitor still running"),
+    including the footer form cut off at the pane width.
 
 - **Queued steering.** `horch send --kind steer` queues a note for a busy worker without
   waiting for idle. With `steering = true` (default off), Claude workers started by

@@ -8,7 +8,7 @@ import (
 
 // Screen parsing for agent TUIs. herdr reports status and interactive readiness, but some
 // states are visible only on screen: a Claude Code composer holding unsubmitted text, a
-// startup dialog that holds the agent before its first prompt, or a background shell the
+// startup dialog that holds the agent before its first prompt, or a background job the
 // agent is waiting on. Every helper here is conservative: when a screen is not recognized
 // it reports "unknown" and callers fall back to herdr's status.
 
@@ -120,14 +120,24 @@ func looksLikeDialog(screen string) bool {
 	return dialogHints.MatchString(screen)
 }
 
-// Claude Code shows "· 1 shell still running" after the turn and "1 shell · ↓ to manage"
-// in the footer.
-var backgroundShell = regexp.MustCompile(`(?i)\b\d+\s+(background\s+)?shells?\s+((still\s+)?running\b|·\s*↓\s*to\s+manage)`)
+// Claude Code lists the background jobs it is waiting on: shells, monitors, or both in
+// either order ("· 1 shell, 1 monitor still running" after the turn, "2 shells, 1 monitor ·
+// ↓ to manage" in the footer). The footer is cut at the pane width, so a "· "-led job list
+// that runs to the end of the line counts too, down to a two-letter prefix of the last
+// word ("· 1 shell, 1 monito").
+const (
+	bgJob     = `\d+[ \t]+(?:background[ \t]+)?(?:shells?|monitors?)`
+	bgJobList = bgJob + `(?:[ \t]*,[ \t]*` + bgJob + `)*`
+	bgJobCut  = `\d+[ \t]+(?:background[ \t]+)?(?:sh(?:e(?:l(?:ls?)?)?)?|mo(?:n(?:i(?:t(?:o(?:rs?)?)?)?)?)?)`
+)
 
-// backgroundShellRunning reports Claude Code's footer for a background shell it started
-// ("1 shell still running"): the agent is idle but waiting on that job.
-func backgroundShellRunning(screen string) bool {
-	return backgroundShell.MatchString(screen)
+var backgroundJob = regexp.MustCompile(`(?im)\b` + bgJobList + `[ \t]+(?:(?:still[ \t]+)?running\b|·[ \t]*↓[ \t]*to[ \t]+manage)` +
+	`|·[ \t]*(?:` + bgJob + `[ \t]*,[ \t]*)*` + bgJobCut + `[ \t]*$`)
+
+// backgroundJobRunning reports Claude Code's notice for background shells or monitors it
+// started ("1 shell, 1 monitor still running"): the agent is idle but waiting on them.
+func backgroundJobRunning(screen string) bool {
+	return backgroundJob.MatchString(screen)
 }
 
 // lastLines returns the last n non-blank lines of screen.

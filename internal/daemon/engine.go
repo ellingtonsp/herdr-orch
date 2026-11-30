@@ -46,8 +46,8 @@ type Config struct {
 	// the coordinator is told the prompt may not have landed.
 	UnobservedAfter time.Duration
 	// IdleWaitBound is how long an idle worker that is legitimately waiting (an open
-	// `horch ask`, or a background shell still running in its pane) is left alone before
-	// the coordinator is told once.
+	// `horch ask`, or a background shell or monitor still running in its pane) is left
+	// alone before the coordinator is told once.
 	IdleWaitBound time.Duration
 	// BlockedAfter is how long a worker must stay blocked before it is escalated, so a
 	// permission prompt that auto mode or the coordinator clears in seconds pages nobody.

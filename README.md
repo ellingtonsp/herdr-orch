@@ -377,7 +377,7 @@ Daemon environment (set before it starts):
 | Variable | Default | Meaning |
 |---|---|---|
 | `HORCH_IDLE_REPORT_AFTER` | `3m` | Idle-without-report delay when the run sets none |
-| `HORCH_IDLE_WAIT_BOUND` | `30m` | How long a worker waiting on an open `horch ask` or a background shell is left unreported |
+| `HORCH_IDLE_WAIT_BOUND` | `30m` | How long a worker waiting on an open `horch ask` or a background shell or monitor is left unreported |
 | `HORCH_BLOCKED_AFTER` | `20s` | How long a worker must stay blocked before escalation |
 | `HORCH_UNOBSERVED_AFTER` | `90s` | No activity after dispatch before escalation |
 

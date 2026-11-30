@@ -59,7 +59,7 @@ A dispatch settles only when **both** hold:
   produces one `escalation` to the coordinator per idle episode, with the last lines of its
   screen. The dispatch stays open and nothing is re-dispatched — long loops, CI waits and
   background jobs look exactly like this. A worker waiting on its own open `horch ask`, or
-  with a background shell still running in its pane, is not reported until that wait
+  with a background shell or monitor still running in its pane, is not reported until that wait
   passes 30 minutes (then once). Decide on your next tick:
   `horch dispatch nudge --task tN` (asks it to report or say what it is waiting on; refused
   while it is working) or `horch dispatch fail --task tN --reason "..."` (counts the attempt).

@@ -33,9 +33,31 @@ func TestScreenParsing(t *testing.T) {
 	if !looksLikeDialog("Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n Enter to confirm · Esc to exit") || looksLikeDialog(ruled) {
 		t.Error("dialog heuristic")
 	}
-	for s, want := range map[string]bool{"  1 shell still running": true, "2 background shells running · ↓ to manage": true, "✻ Worked for 9s · done 3:50 PM · 1 shell still running": true, "  ⏵⏵ auto mode on · 1 shell · ↓ to manage": true, "a shell is fine": false} {
-		if backgroundShellRunning(s) != want {
-			t.Errorf("backgroundShellRunning(%q) != %v", s, want)
+	for s, want := range map[string]bool{
+		"  1 shell still running":                                                  true,
+		"2 background shells running · ↓ to manage":                                true,
+		"✻ Worked for 9s · done 3:50 PM · 1 shell still running":                   true,
+		"  ⏵⏵ auto mode on · 1 shell · ↓ to manage":                                true,
+		"1 monitor still running":                                                  true,
+		"2 shells, 1 monitor still running":                                        true,
+		"1 monitor, 2 shells still running":                                        true,
+		"3 monitors still running":                                                 true,
+		"1 monitor · ↓ to manage":                                                  true,
+		"  ⏵⏵ auto mode on · 2 shells, 1 monitor · ↓ to manage":                    true,
+		"✻ Brewed for 1h 4m 18s · done 5:03 PM · 1 shell, 1 monitor still running": true,
+		"  ⏵⏵ auto mode on · PR #12 · 1 shell, 1 monito":                           true,
+		"  ⏵⏵ auto mode on · PR #12 · 1 shell, 1 monito  \nnext":                   true,
+		"  ⏵⏵ auto mode on · 2 monitors, 1 sh":                                     true,
+		"  ⏵⏵ auto mode on · 1 shell":                                              true,
+		"a shell is fine":                                                          false,
+		"a monitor is fine":                                                        false,
+		"we ran 2 shells and 1 monitor yesterday":                                  false,
+		"  ⏵⏵ auto mode on · 1 shell is fine":                                      false,
+		"the shell still running the build was killed":                             false,
+		"1 monitoring dashboard still running":                                     false,
+	} {
+		if backgroundJobRunning(s) != want {
+			t.Errorf("backgroundJobRunning(%q) != %v", s, want)
 		}
 	}
 }
