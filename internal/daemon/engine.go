@@ -76,6 +76,9 @@ func DefaultConfig() Config {
 }
 
 type Engine struct {
+	reservedMu   sync.Mutex
+	reserved     config.Config // the reserved callers last read from the user config
+	reservedSeen bool
 	processMu    sync.Mutex // serialize process launch, registration and cleanup
 	starting     map[string]int
 	processes    processHost

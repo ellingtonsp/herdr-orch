@@ -47,7 +47,8 @@ Running several agents in parallel breaks down in the same few places:
   run. horch settles on the worker's report plus herdr's agent state, and escalates a worker that is
   blocked at a prompt, idle without reporting, or never started.
 - **Decision gates:** block a task on a human question with fixed options. Resolve from the CLI or the
-  gate popup.
+  gate popup. A gate can be reserved for one caller that holds a token, so the agent that asked
+  cannot answer it (see [Reserved callers](#reserved-callers)).
 - **Workers:** start claude / codex / pi / any herdr agent kind in a new tab or an existing pane,
   read their screen, stop, release, retain, or abandon them.
 - **PR CI watch:** `horch pr watch 12 --repo you/myapp [--until green|merged]` follows the
@@ -388,12 +389,47 @@ Linear team. Secrets come only from the environment or the macOS Keychain, never
 `horch config` shows what is missing.
 
 CLI environment: `HORCH_AS` acts as another identity (default: the herdr pane, else `human`).
+`HORCH_TOKEN_FILE` names the file holding a reserved caller's token.
 `HORCH_PRINCIPAL` names the human behind plan edits made from a pane.
 `HORCH_BIN_DIR` sets where `install-cli` puts the symlink.
 
 State lives in herdr's plugin state directory, one SQLite database per herdr session:
 `~/.local/state/herdr/plugins/herdr-orch/sessions/<session>/` (`orch.db`, `daemon.log`,
 `archive/` for released workers' transcripts).
+
+## Reserved callers
+
+A caller name is whatever the client sends: `$HORCH_AS`, else the herdr pane, else `human`. That is
+fine between cooperating agents, but it means `decided_by` on a gate proves nothing. Anything that
+can reach the socket can resolve a gate as itself, as `human`, or under any name it likes.
+
+A reserved caller is a name the daemon accepts only with a token:
+
+```bash
+horch caller reserve owner-app --token-file ~/.local/state/owner-app/horch.token
+horch gate create --task t3 --question "Merge the Acme deploy?" --options merge,hold --resolver owner-app
+```
+
+`caller reserve` writes a random token to the file (mode 0600, never printed) and its SHA-256 under
+`[reserved_callers]` in the config file. `--rotate` replaces an existing one. From then on:
+
+- A request whose caller is `owner-app` is refused with `reserved_caller` unless it carries the
+  token, for every command. The CLI reads the token from the file `HORCH_TOKEN_FILE` names:
+  `HORCH_AS=owner-app HORCH_TOKEN_FILE=<path> horch gate resolve --id g1 --decision merge`.
+- A gate made with `--resolver owner-app` is refused with `gate_reserved` for everyone else and
+  stays pending. `--resolver` takes only a reserved name (`unknown_resolver` otherwise).
+- `horch status --json` lists the names in `reserved_callers`, so a client can check that this
+  daemon enforces them before relying on it.
+
+So a gate that reads `"resolver": "owner-app"`, `"status": "resolved"` and
+`"decided_by": "owner-app"` in `horch gate list --all --json` was resolved by the holder of that
+token and nobody else. Check all three: a gate with no `resolver` can be resolved by anyone.
+
+What this does not do: the token file and the config file belong to your user, so a process running
+as you can read the one or rewrite the other. The daemon notifies you when the reserved set changes,
+the daemon and scheduled commands never inherit `HORCH_TOKEN_FILE`, and an unreadable config keeps
+the last reserved set. Keep the token away from the agents you are gating, by whatever your agent
+runtime offers for that. The gate popup resolves as `human`, so it cannot resolve a reserved gate.
 
 ## Web UI
 

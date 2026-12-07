@@ -245,6 +245,8 @@ var migrations = []string{
 	`ALTER TABLE messages ADD COLUMN injected_at INTEGER;
  ALTER TABLE messages ADD COLUMN acked_at INTEGER;
  ALTER TABLE messages ADD COLUMN inject_count INTEGER NOT NULL DEFAULT 0;`,
+	// 11: a gate may name the one caller allowed to resolve it.
+	`ALTER TABLE gates ADD COLUMN resolver TEXT;`,
 }
 
 func (s *Store) migrate() error {

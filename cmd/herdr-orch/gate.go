@@ -160,6 +160,10 @@ func (m *gateModel) View() string {
 		}
 		fmt.Fprintf(&b, "%s%s %s task %s\n", cur, bold.Render(g.ID), statusStyle(g.Status).Render(g.Status), or(g.TaskID, "-"))
 		fmt.Fprintf(&b, "     %s\n", g.Question)
+		if g.Resolver != "" {
+			// The daemon refuses everyone else, this popup included.
+			fmt.Fprintf(&b, "     %s\n", dim.Render("reserved for "+g.Resolver))
+		}
 		if i == m.sel {
 			for j, o := range g.Options {
 				fmt.Fprintf(&b, "     %s %s\n", cyan.Render(fmt.Sprintf("[%d]", j+1)), o)

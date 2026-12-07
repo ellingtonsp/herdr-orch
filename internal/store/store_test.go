@@ -171,6 +171,41 @@ func TestGateBlocksTask(t *testing.T) {
 	refusal(t, err, "task_not_gateable")
 }
 
+func TestReservedGateTakesOnlyItsProvenResolver(t *testing.T) {
+	s := open(t)
+	r := must[Run](t)(s.CreateRun("gate", ""))
+	a := must[Task](t)(s.CreateTask(r.ID, "A", "", nil))
+	g := must[Gate](t)(s.CreateReservedGate("", a.ID, "merge?", []string{"merge", "hold"}, 0, "owner-app"))
+	if g.Resolver != "owner-app" {
+		t.Fatalf("resolver not stored: %+v", g)
+	}
+	for _, try := range []struct {
+		by     string
+		proven bool
+	}{{"human", false}, {"w1:p2", false}, {"w1:p2", true}, {"owner-app", false}} {
+		_, _, err := s.ResolveGateAs(g.ID, "merge", try.by, try.proven)
+		refusal(t, err, "gate_reserved")
+	}
+	_, _, err := s.ResolveGate(g.ID, "merge", "owner-app")
+	refusal(t, err, "gate_reserved")
+	if got := must[Gate](t)(s.GetGate(g.ID)); got.Status != GatePending || status(t, s, a.ID) != TaskBlocked {
+		t.Fatalf("a refused resolve changed the gate: %+v", got)
+	}
+	done, ready, err := s.ResolveGateAs(g.ID, "merge", "owner-app", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != GateResolved || done.DecidedBy != "owner-app" || done.Resolver != "owner-app" || len(ready) != 1 {
+		t.Fatalf("resolve: %+v ready=%v", done, ready)
+	}
+	// A proven caller is still an ordinary caller on an ordinary gate.
+	b := must[Task](t)(s.CreateTask(r.ID, "B", "", nil))
+	plain := must[Gate](t)(s.CreateGate("", b.ID, "ok?", nil, 0))
+	if got, _, err := s.ResolveGateAs(plain.ID, "yes", "owner-app", true); err != nil || got.Resolver != "" {
+		t.Fatalf("plain gate: %+v %v", got, err)
+	}
+}
+
 func TestGateTimeoutKeepsTaskBlocked(t *testing.T) {
 	s := open(t)
 	now := time.Unix(1000, 0)

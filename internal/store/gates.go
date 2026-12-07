@@ -6,25 +6,28 @@ import (
 )
 
 type Gate struct {
-	ID         string   `json:"id"`
-	RunID      string   `json:"run_id"`
-	TaskID     string   `json:"task_id,omitempty"`
-	Question   string   `json:"question"`
-	Options    []string `json:"options"`
-	Status     string   `json:"status"`
-	Decision   string   `json:"decision,omitempty"`
-	DecidedBy  string   `json:"decided_by,omitempty"`
-	TimeoutAt  int64    `json:"timeout_at,omitempty"`
-	CreatedAt  int64    `json:"created_at"`
-	ResolvedAt int64    `json:"resolved_at,omitempty"`
+	ID        string   `json:"id"`
+	RunID     string   `json:"run_id"`
+	TaskID    string   `json:"task_id,omitempty"`
+	Question  string   `json:"question"`
+	Options   []string `json:"options"`
+	Status    string   `json:"status"`
+	Decision  string   `json:"decision,omitempty"`
+	DecidedBy string   `json:"decided_by,omitempty"`
+	// Resolver, when set, is the only caller that may resolve the gate, and only on a
+	// request the daemon has proven to come from that reserved caller.
+	Resolver   string `json:"resolver,omitempty"`
+	TimeoutAt  int64  `json:"timeout_at,omitempty"`
+	CreatedAt  int64  `json:"created_at"`
+	ResolvedAt int64  `json:"resolved_at,omitempty"`
 }
 
-const gateCols = `id,run_id,COALESCE(task_id,''),question,options,status,COALESCE(decision,''),COALESCE(decided_by,''),COALESCE(timeout_at,0),created_at,COALESCE(resolved_at,0)`
+const gateCols = `id,run_id,COALESCE(task_id,''),question,options,status,COALESCE(decision,''),COALESCE(decided_by,''),COALESCE(timeout_at,0),created_at,COALESCE(resolved_at,0),COALESCE(resolver,'')`
 
 func scanGate(r interface{ Scan(...any) error }) (Gate, error) {
 	var g Gate
 	var opts string
-	err := r.Scan(&g.ID, &g.RunID, &g.TaskID, &g.Question, &opts, &g.Status, &g.Decision, &g.DecidedBy, &g.TimeoutAt, &g.CreatedAt, &g.ResolvedAt)
+	err := r.Scan(&g.ID, &g.RunID, &g.TaskID, &g.Question, &opts, &g.Status, &g.Decision, &g.DecidedBy, &g.TimeoutAt, &g.CreatedAt, &g.ResolvedAt, &g.Resolver)
 	g.Options = parseList(opts)
 	return g, err
 }
@@ -67,6 +70,11 @@ func (s *Store) ListGates(run string, pendingOnly bool) ([]Gate, error) {
 // CreateGate adds a pending decision gate. With a task, the task is blocked until the gate
 // is resolved; the task must not be dispatched or finished.
 func (s *Store) CreateGate(run, task, question string, options []string, timeoutAt int64) (Gate, error) {
+	return s.CreateReservedGate(run, task, question, options, timeoutAt, "")
+}
+
+// CreateReservedGate is CreateGate with a resolver: the one caller that may resolve it ("" = anyone).
+func (s *Store) CreateReservedGate(run, task, question string, options []string, timeoutAt int64, resolver string) (Gate, error) {
 	if question == "" {
 		return Gate{}, refuse("bad_value", "gate needs a question")
 	}
@@ -92,8 +100,8 @@ func (s *Store) CreateGate(run, task, question string, options []string, timeout
 		if timeoutAt > 0 {
 			to = timeoutAt
 		}
-		if _, err := tx.Exec(`INSERT INTO gates(id,run_id,task_id,question,options,status,timeout_at,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-			id, run, nullStr(task), question, jsonList(dedupe(options)), GatePending, to, now); err != nil {
+		if _, err := tx.Exec(`INSERT INTO gates(id,run_id,task_id,question,options,status,timeout_at,created_at,resolver) VALUES(?,?,?,?,?,?,?,?,?)`,
+			id, run, nullStr(task), question, jsonList(dedupe(options)), GatePending, to, now, nullStr(resolver)); err != nil {
 			return err
 		}
 		_, err = refreshReadiness(tx, run, now)
@@ -106,8 +114,14 @@ func (s *Store) CreateGate(run, task, question string, options []string, timeout
 }
 
 // ResolveGate records a decision (must be one of the options, when options were given) and
-// unblocks the gate's task. Timed-out gates can still be resolved.
+// unblocks the gate's task. Timed-out gates can still be resolved. A reserved gate is refused.
 func (s *Store) ResolveGate(id, decision, by string) (Gate, []string, error) {
+	return s.ResolveGateAs(id, decision, by, false)
+}
+
+// ResolveGateAs is ResolveGate for a caller whose identity the daemon has checked. A gate
+// with a resolver is resolved only by that caller, and only when proven is true.
+func (s *Store) ResolveGateAs(id, decision, by string, proven bool) (Gate, []string, error) {
 	var ready []string
 	err := s.tx(func(tx *sql.Tx) error {
 		g, err := scanGate(tx.QueryRow(`SELECT `+gateCols+` FROM gates WHERE id=?`, id))
@@ -118,6 +132,9 @@ func (s *Store) ResolveGate(id, decision, by string) (Gate, []string, error) {
 		}
 		if g.Status == GateResolved {
 			return refuse("gate_resolved", "gate %s was already resolved: %s", id, g.Decision)
+		}
+		if g.Resolver != "" && (by != g.Resolver || !proven) {
+			return refuse("gate_reserved", "gate %s is reserved for %s", id, g.Resolver)
 		}
 		if decision == "" {
 			return refuse("bad_value", "a decision is required")

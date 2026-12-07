@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Reserved callers and reserved gates.** `decided_by` on a gate was whatever name the client
+  sent, so it could not show who decided. `horch caller reserve NAME --token-file PATH` reserves
+  a caller name: the daemon refuses any request under it without the token (`reserved_caller`),
+  read from the file `HORCH_TOKEN_FILE` names. `horch gate create --resolver NAME` reserves a gate
+  for that caller and refuses everyone else (`gate_reserved`). `horch status --json` lists
+  `reserved_callers`. The daemon notifies when the reserved set changes, and neither it nor
+  scheduled commands inherit `HORCH_TOKEN_FILE`. Database schema 11 adds `gates.resolver`.
 - **Dispatch reliability.** Six recurring failures are now handled deterministically:
   - Sends to a busy Claude Code pane no longer time out waiting for idle. The message is
     typed as one line into Claude's input queue (long bodies point at `horch inbox`),

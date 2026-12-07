@@ -9,6 +9,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"github.com/ellingtonsp/herdr-orch/internal/rpc"
 	"github.com/ellingtonsp/herdr-orch/internal/store"
 )
 
@@ -168,7 +169,8 @@ func (e *Engine) runAction(ctx context.Context, a Action) (string, bool) {
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, bin, a.Args...)
-		env := os.Environ()
+		// A scheduled command acts under a name anyone could ask for, so it never carries a token.
+		env := rpc.WithoutToken(os.Environ())
 		if a.As != "" {
 			env = append(env, "HORCH_AS="+a.As)
 		}

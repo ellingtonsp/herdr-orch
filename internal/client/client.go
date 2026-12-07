@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,24 @@ import (
 type Client struct {
 	Paths  paths.Paths
 	Caller string
+	// Token proves Caller when the name is reserved. It comes from the file $HORCH_TOKEN_FILE
+	// names, never from an argument, so it does not show in the process list.
+	Token string
+}
+
+func (c *Client) who() rpc.Who { return rpc.Who{Caller: c.Caller, Token: c.Token} }
+
+// callerToken reads the token file, if one is named. The error never includes its contents.
+func callerToken() (string, error) {
+	path := os.Getenv(rpc.TokenFileEnv)
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("%s: cannot read the token file", rpc.TokenFileEnv)
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 // Caller identifies who is talking: $HORCH_AS, else the herdr pane, else "human".
@@ -38,7 +57,11 @@ func New() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Paths: p, Caller: Caller()}, nil
+	token, err := callerToken()
+	if err != nil {
+		return nil, err
+	}
+	return &Client{Paths: p, Caller: Caller(), Token: token}, nil
 }
 
 // Idempotent ops can be re-sent safely when the connection drops mid-request: they only
@@ -58,7 +81,7 @@ var idempotent = map[string]bool{
 // after it was sent is retried only when op is idempotent; otherwise it returns an
 // `outcome_unknown` error instead of risking a duplicate question, message or dispatch.
 func (c *Client) Call(ctx context.Context, op string, args, out any) error {
-	err := rpc.Call(ctx, c.Paths.Sock, op, c.Caller, args, out)
+	err := rpc.CallAs(ctx, c.Paths.Sock, op, c.who(), args, out)
 	lost := errors.Is(err, rpc.ErrLost)
 	if !errors.Is(err, rpc.ErrUnavailable) && !lost {
 		return err
@@ -69,19 +92,19 @@ func (c *Client) Call(ctx context.Context, op string, args, out any) error {
 	if lost && !idempotent[op] {
 		return &rpc.Error{Code: "outcome_unknown", Message: lostAdvice(op)}
 	}
-	return rpc.Call(ctx, c.Paths.Sock, op, c.Caller, args, out)
+	return rpc.CallAs(ctx, c.Paths.Sock, op, c.who(), args, out)
 }
 
 // Stream runs a streaming op, starting the daemon first if its socket is dead.
 func (c *Client) Stream(ctx context.Context, op string, args any, fn func(json.RawMessage) error) error {
-	err := rpc.Stream(ctx, c.Paths.Sock, op, c.Caller, args, fn)
+	err := rpc.StreamAs(ctx, c.Paths.Sock, op, c.who(), args, fn)
 	if !errors.Is(err, rpc.ErrUnavailable) {
 		return err
 	}
 	if err := c.ensureDaemon(ctx); err != nil {
 		return err
 	}
-	return rpc.Stream(ctx, c.Paths.Sock, op, c.Caller, args, fn)
+	return rpc.StreamAs(ctx, c.Paths.Sock, op, c.who(), args, fn)
 }
 
 func lostAdvice(op string) string {
@@ -151,7 +174,9 @@ func (c *Client) Spawn() error {
 	cmd := exec.Command(bin, "daemon")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	cmd.Dir = c.Paths.Dir
-	env := os.Environ()
+	// The daemon outlives this command and starts others (schedules), so it never inherits
+	// the name of a token file.
+	env := rpc.WithoutToken(os.Environ())
 	if os.Getenv("HERDR_SESSION") == "" {
 		env = append(env, "HERDR_SESSION="+c.Paths.Session)
 	}

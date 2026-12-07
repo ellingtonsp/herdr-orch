@@ -209,6 +209,9 @@ func printGate(raw json.RawMessage) {
 	if len(g.Options) > 0 {
 		fmt.Printf("  options=%s", strings.Join(g.Options, "/"))
 	}
+	if g.Resolver != "" {
+		fmt.Printf("  reserved for %s", g.Resolver)
+	}
 	if g.Decision != "" {
 		fmt.Printf("  decision=%s by %s", g.Decision, g.DecidedBy)
 	}

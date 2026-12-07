@@ -230,6 +230,9 @@ func (m *boardModel) View() string {
 			if len(g.Options) > 0 {
 				opts = dim.Render(" [" + strings.Join(g.Options, "/") + "]")
 			}
+			if g.Resolver != "" {
+				opts += dim.Render(" reserved for " + g.Resolver)
+			}
 			fmt.Fprintf(&b, "  %-4s %s task %s: %s%s\n", g.ID, statusStyle(g.Status).Render(g.Status), or(g.TaskID, "-"), trunc(g.Question, w/2), opts)
 		}
 	}

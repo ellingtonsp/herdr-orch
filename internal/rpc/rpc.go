@@ -9,13 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"time"
 )
 
 type Request struct {
-	Op     string          `json:"op"`
-	Caller string          `json:"caller"`
-	Args   json.RawMessage `json:"args,omitempty"`
+	Op     string `json:"op"`
+	Caller string `json:"caller"`
+	// Token proves a reserved caller name (see config [reserved_callers]). Empty otherwise.
+	Token string          `json:"token,omitempty"`
+	Args  json.RawMessage `json:"args,omitempty"`
 }
 
 type Error struct {
@@ -42,6 +45,15 @@ var ErrLost = errors.New("connection to daemon lost after the request was sent")
 // ends the stream, fn returns an error, or ctx is done. A daemon that goes away mid-stream
 // yields ErrLost; the caller reconnects (streams are keyed by a cursor, so this is safe).
 func Stream(ctx context.Context, sock, op, caller string, args any, fn func(json.RawMessage) error) error {
+	return StreamAs(ctx, sock, op, Who{Caller: caller}, args, fn)
+}
+
+// Who is the identity a request is sent under: the caller name and, for a reserved name,
+// the token that proves it.
+type Who struct{ Caller, Token string }
+
+// StreamAs is Stream for a caller that may carry a token.
+func StreamAs(ctx context.Context, sock, op string, who Who, args any, fn func(json.RawMessage) error) error {
 	var raw json.RawMessage
 	if args != nil {
 		b, err := json.Marshal(args)
@@ -67,7 +79,7 @@ func Stream(ctx context.Context, sock, op, caller string, args any, fn func(json
 		case <-stop:
 		}
 	}()
-	req, _ := json.Marshal(Request{Op: op, Caller: caller, Args: raw})
+	req, _ := json.Marshal(Request{Op: op, Caller: who.Caller, Token: who.Token, Args: raw})
 	if _, err := conn.Write(append(req, '\n')); err != nil {
 		return errors.Join(ErrUnavailable, err)
 	}
@@ -98,6 +110,11 @@ func Stream(ctx context.Context, sock, op, caller string, args any, fn func(json
 
 // Call sends one request to the daemon at sock and decodes the result into out.
 func Call(ctx context.Context, sock, op, caller string, args any, out any) error {
+	return CallAs(ctx, sock, op, Who{Caller: caller}, args, out)
+}
+
+// CallAs is Call for a caller that may carry a token.
+func CallAs(ctx context.Context, sock, op string, who Who, args any, out any) error {
 	var raw json.RawMessage
 	if args != nil {
 		b, err := json.Marshal(args)
@@ -118,7 +135,7 @@ func Call(ctx context.Context, sock, op, caller string, args any, out any) error
 		<-ctx.Done()
 		conn.Close()
 	}()
-	req, _ := json.Marshal(Request{Op: op, Caller: caller, Args: raw})
+	req, _ := json.Marshal(Request{Op: op, Caller: who.Caller, Token: who.Token, Args: raw})
 	if _, err := conn.Write(append(req, '\n')); err != nil {
 		return errors.Join(ErrUnavailable, err)
 	}
@@ -143,4 +160,19 @@ func Call(ctx context.Context, sock, op, caller string, args any, out any) error
 		return json.Unmarshal(resp.Result, out)
 	}
 	return nil
+}
+
+// TokenFileEnv names the file holding a reserved caller's token.
+const TokenFileEnv = "HORCH_TOKEN_FILE"
+
+// WithoutToken returns env without the token file's name, for processes that must not
+// inherit a reserved identity.
+func WithoutToken(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, TokenFileEnv+"=") {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

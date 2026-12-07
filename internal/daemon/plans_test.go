@@ -195,7 +195,7 @@ func TestPlanSubscribeDeliversOverSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer ln.Close()
-	go serve(ctx, ln, x.e.Ops(), x.e.Streams(), t.Logf)
+	go serve(ctx, ln, x.e.Ops(), x.e.Streams(), x.e.checkCaller, t.Logf)
 
 	got := make(chan store.PlanEvent, 16)
 	sctx, scancel := context.WithCancel(ctx)
@@ -327,7 +327,7 @@ func TestPlanSubscribeBlockedWriterIsReaped(t *testing.T) {
 	defer peer.Close()
 	done := make(chan struct{})
 	go func() {
-		handle(context.Background(), shortPlanWriteDeadline{server}, x.e.Ops(), x.e.Streams(), t.Logf)
+		handle(context.Background(), shortPlanWriteDeadline{server}, x.e.Ops(), x.e.Streams(), x.e.checkCaller, t.Logf)
 		close(done)
 	}()
 	request, _ := json.Marshal(rpc.Request{Op: "plan.subscribe", Caller: "human", Args: json.RawMessage(`{"all":true}`)})

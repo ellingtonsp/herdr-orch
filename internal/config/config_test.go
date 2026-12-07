@@ -255,3 +255,98 @@ func TestRequiredChecksFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestReservedCallers(t *testing.T) {
+	hash := HashCallerToken("t0ken")
+	c, err := LoadFile(write(t, "[reserved_callers]\nowner-app = \""+hash+"\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ReservedNames(); len(got) != 1 || got[0] != "owner-app" {
+		t.Fatalf("names: %v", got)
+	}
+	if !c.ProvesCaller("owner-app", "t0ken") || c.ProvesCaller("owner-app", "other") || c.ProvesCaller("owner-app", "") || c.ProvesCaller("someone", "t0ken") {
+		t.Fatal("ProvesCaller accepts the wrong token or name")
+	}
+	for _, body := range []string{
+		"[reserved_callers]\nhuman = \"" + hash + "\"\n",
+		"[reserved_callers]\n\"w1:p1\" = \"" + hash + "\"\n",
+		"[reserved_callers]\nowner-app = \"t0ken\"\n",
+		"[reserved_callers]\nowner-app = \"sha256:abc\"\n",
+	} {
+		if _, err := LoadFile(write(t, body)); err == nil {
+			t.Fatalf("accepted: %q", body)
+		}
+	}
+}
+
+func TestReserveCallerWritesTheTokenAndItsHash(t *testing.T) {
+	path := write(t, "default_project = \"myapp\"\n\n[owner]\nprincipal = \"you\"\n\n[projects.myapp]\nrepo = \"you/myapp\"\n")
+	tokenFile := filepath.Join(t.TempDir(), "state", "owner.token")
+	if err := ReserveCaller(path, "owner-app", tokenFile, false); err != nil {
+		t.Fatal(err)
+	}
+	token, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(tokenFile); info.Mode().Perm() != 0o600 {
+		t.Fatalf("token file mode %v", info.Mode().Perm())
+	}
+	c, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.ProvesCaller("owner-app", strings.TrimSpace(string(token))) || len(strings.TrimSpace(string(token))) != 64 {
+		t.Fatal("the token on disk does not prove the reserved name")
+	}
+	if c.DefaultProject != "myapp" || c.Owner.Principal != "you" {
+		t.Fatalf("the rest of the config changed: %+v", c)
+	}
+	text, _ := os.ReadFile(path)
+	if strings.Contains(string(text), strings.TrimSpace(string(token))) {
+		t.Fatal("the token itself is in the config file")
+	}
+
+	// A second name joins the table; the first keeps its token.
+	other := filepath.Join(t.TempDir(), "other.token")
+	if err := ReserveCaller(path, "second.app", other, false); err != nil {
+		t.Fatal(err)
+	}
+	c, _ = LoadFile(path)
+	if len(c.ReservedCallers) != 2 || !c.ProvesCaller("owner-app", strings.TrimSpace(string(token))) {
+		t.Fatalf("after a second reservation: %v", c.ReservedNames())
+	}
+
+	// Taken names and existing files are left alone unless rotating.
+	if err := ReserveCaller(path, "owner-app", filepath.Join(t.TempDir(), "x"), false); err == nil {
+		t.Fatal("reserved a taken name")
+	}
+	if err := ReserveCaller(path, "third", tokenFile, false); err == nil {
+		t.Fatal("overwrote a token file")
+	}
+	if err := ReserveCaller(path, "owner-app", tokenFile, true); err != nil {
+		t.Fatal(err)
+	}
+	rotated, _ := os.ReadFile(tokenFile)
+	c, _ = LoadFile(path)
+	if string(rotated) == string(token) || c.ProvesCaller("owner-app", strings.TrimSpace(string(token))) || !c.ProvesCaller("owner-app", strings.TrimSpace(string(rotated))) || len(c.ReservedCallers) != 2 {
+		t.Fatal("rotating did not replace the token")
+	}
+	for _, bad := range []string{"human", "Owner", "w1:p1", ""} {
+		if err := ReserveCaller(path, bad, filepath.Join(t.TempDir(), "y"), false); err == nil {
+			t.Fatalf("reserved %q", bad)
+		}
+	}
+}
+
+func TestReserveCallerStartsAConfigFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "horch", "config.toml")
+	tokenFile := filepath.Join(t.TempDir(), "owner.token")
+	if err := ReserveCaller(path, "owner-app", tokenFile, false); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := LoadFile(path); err != nil || len(c.ReservedCallers) != 1 {
+		t.Fatalf("new config: %v %v", c.ReservedNames(), err)
+	}
+}
