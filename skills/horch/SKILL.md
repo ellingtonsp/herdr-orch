@@ -201,6 +201,11 @@ horch schedule list | run --id s1 | enable --id s1 --off | rm --id s1
 A gate blocks its task until resolved (from the CLI or the herdr "resolve gate" popup);
 a timed-out gate escalates and keeps the task blocked.
 
+A gate made with `--resolver NAME` is reserved: only the holder of that name's token can
+resolve it, and you are not that holder. `horch gate resolve` on it refuses `gate_reserved`.
+Do not look for another way to resolve it. Wait, and act only when `horch gate list --all
+--json` shows `status` `resolved` with `resolver` and `decided_by` both equal to that name.
+
 ## Day plan
 
 The published `<date>.plan.md` is the start and end of the day. In between, the plan lives in

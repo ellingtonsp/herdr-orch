@@ -6,12 +6,17 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -36,6 +41,45 @@ type Config struct {
 	// Steering installs the queued-steering hook into workers started with --agent claude.
 	// Default off.
 	Steering bool `toml:"steering" json:"steering"`
+	// ReservedCallers maps a caller name to the hash of its token ("sha256:<hex>"). A request
+	// under a reserved name is refused without the token. The hash is not a secret.
+	ReservedCallers map[string]string `toml:"reserved_callers" json:"reserved_callers,omitempty"`
+}
+
+var (
+	reservedName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	reservedHash = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+// ValidReservedName reports whether name can be reserved: lowercase letters, digits, ".",
+// "_" and "-", and not a name the daemon gives out itself.
+func ValidReservedName(name string) bool {
+	return reservedName.MatchString(name) && name != "human" && name != "daemon"
+}
+
+// HashCallerToken is the form a reserved caller's token takes in the config file.
+func HashCallerToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// ReservedNames lists the reserved caller names, sorted.
+func (c Config) ReservedNames() []string {
+	names := make([]string, 0, len(c.ReservedCallers))
+	for name := range c.ReservedCallers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ProvesCaller reports whether token is the one reserved for name.
+func (c Config) ProvesCaller(name, token string) bool {
+	want, ok := c.ReservedCallers[name]
+	if !ok || token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(want), []byte(HashCallerToken(token))) == 1
 }
 
 // Web holds listener preferences; identity is supplied by a trusted tailnet proxy.
@@ -243,6 +287,14 @@ func (c Config) Validate() error {
 			}
 		}
 	}
+	for _, name := range c.ReservedNames() {
+		if !ValidReservedName(name) {
+			return fmt.Errorf("reserved_callers.%s: want a name of lowercase letters, digits, '.', '_' or '-', other than human or daemon", name)
+		}
+		if !reservedHash.MatchString(c.ReservedCallers[name]) {
+			return fmt.Errorf("reserved_callers.%s: want sha256:<64 hex digits>, as `horch caller reserve` writes it", name)
+		}
+	}
 	roles := make([]string, 0, len(c.Agents))
 	for r := range c.Agents {
 		roles = append(roles, r)
@@ -329,4 +381,110 @@ func (c Config) Missing() []string {
 		m = append(m, "linear api key (env or Keychain)")
 	}
 	return m
+}
+
+// ReserveCaller reserves name: it writes a new random token to tokenFile (mode 0600) and its
+// hash under [reserved_callers] in the config at path. An existing reservation, or an
+// existing token file, is replaced only with rotate. The token is never returned or printed.
+func ReserveCaller(path, name, tokenFile string, rotate bool) error {
+	if !ValidReservedName(name) {
+		return errors.New("want a name of lowercase letters, digits, '.', '_' or '-', other than human or daemon")
+	}
+	if !filepath.IsAbs(tokenFile) {
+		return errors.New("the token file needs a full path")
+	}
+	c, err := LoadFile(path)
+	if err != nil {
+		return err
+	}
+	if _, taken := c.ReservedCallers[name]; taken && !rotate {
+		return fmt.Errorf("%s is already reserved; pass --rotate to give it a new token", name)
+	}
+	if _, err := os.Stat(tokenFile); err == nil && !rotate {
+		return fmt.Errorf("%s exists; pass --rotate to replace it", tokenFile)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	token := hex.EncodeToString(raw)
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	next := withReservedCaller(string(data), name, HashCallerToken(token))
+	// Check the result reads back before anything is written.
+	check := filepath.Join(filepath.Dir(path), ".config.toml.new")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(check, []byte(next), 0o644); err != nil {
+		return err
+	}
+	defer os.Remove(check)
+	if got, err := LoadFile(check); err != nil || got.ReservedCallers[name] != HashCallerToken(token) {
+		return fmt.Errorf("%s: could not add the reservation; add [reserved_callers] by hand", path)
+	}
+	if err := os.MkdirAll(filepath.Dir(tokenFile), 0o700); err != nil {
+		return err
+	}
+	if err := writePrivate(tokenFile, token+"\n"); err != nil {
+		return err
+	}
+	// Written in place, so a config file that is a link stays one.
+	return os.WriteFile(path, []byte(next), 0o644)
+}
+
+// writePrivate replaces path with content readable by its owner only.
+func writePrivate(path, content string) error {
+	tmp := path + ".new"
+	_ = os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// withReservedCaller returns the config text with name = hash under [reserved_callers],
+// replacing the name's line if it is there and adding the table if it is not.
+func withReservedCaller(text, name, hash string) string {
+	// Quoted, because a bare name with a dot in it would be read as a nested table.
+	entry := fmt.Sprintf("%q = %q", name, hash)
+	lines := strings.Split(text, "\n")
+	header := -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "[reserved_callers]" {
+			header = i
+			continue
+		}
+		if header >= 0 && strings.HasPrefix(t, "[") {
+			break
+		}
+		if header >= 0 {
+			key, _, found := strings.Cut(t, "=")
+			if found && strings.Trim(strings.TrimSpace(key), `"'`) == name {
+				lines[i] = entry
+				return strings.Join(lines, "\n")
+			}
+		}
+	}
+	if header >= 0 {
+		lines = append(lines[:header+1], append([]string{entry}, lines[header+1:]...)...)
+		return strings.Join(lines, "\n")
+	}
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	return text + "\n# Caller names a request may use only with their token. See README, Reserved callers.\n[reserved_callers]\n" + entry + "\n"
 }

@@ -135,7 +135,10 @@ func TestConsumerLeaseReleasedAfterSocketDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { handle(context.Background(), server, x.e.Ops(), x.e.Streams(), t.Logf); close(done) }()
+	go func() {
+		handle(context.Background(), server, x.e.Ops(), x.e.Streams(), x.e.checkCaller, t.Logf)
+		close(done)
+	}()
 	raw, _ := json.Marshal(map[string]any{"wait": true, "timeout_ms": 5000, "consumer": "disconnect client"})
 	req, _ := json.Marshal(rpc.Request{Op: "check", Caller: coord, Args: raw})
 	if _, err := client.Write(append(req, '\n')); err != nil {

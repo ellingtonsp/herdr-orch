@@ -11,11 +11,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ellingtonsp/herdr-orch/internal/client"
+	"github.com/ellingtonsp/herdr-orch/internal/config"
 	"github.com/ellingtonsp/herdr-orch/internal/daemon"
 	"github.com/ellingtonsp/herdr-orch/internal/rpc"
 	"github.com/ellingtonsp/herdr-orch/internal/store"
@@ -58,8 +60,9 @@ const usage = `horch — herdr orchestration (mailbox, tasks, dispatch, gates, w
   horch lease release --resource RESOURCE --worker PANE|NAME   horch lease list
   horch sweep [--dry-run]
 
-  horch gate create [--task T] --question Q [--options a,b] [--timeout 1h]
+  horch gate create [--task T] --question Q [--options a,b] [--timeout 1h] [--resolver NAME]
   horch gate resolve --id G --decision D             horch gate list [--all]
+  horch caller reserve NAME --token-file PATH [--rotate]   a name only its token holder may use
 
   horch schedule add --cron "*/30 * * * *" (--horch "dispatch next" | --prompt-to NAME --prompt TEXT)
   horch schedule list | rm --id S | run --id S | enable --id S [--off]
@@ -230,6 +233,8 @@ func dispatch(ctx context.Context, args []string) error {
 		return cmdWorker(ctx, sub, tail(rest))
 	case "gate":
 		return cmdGate(ctx, sub, tail(rest))
+	case "caller":
+		return cmdCaller(sub, tail(rest))
 	case "schedule":
 		return cmdSchedule(ctx, sub, tail(rest))
 	case "plan":
@@ -760,6 +765,7 @@ func cmdGate(ctx context.Context, sub string, args []string) error {
 	id := f.String("id", "", "")
 	decision := f.String("decision", "", "")
 	all := f.Bool("all", false, "")
+	resolver := f.String("resolver", "", "")
 	pos, err := parse(f, args)
 	if err != nil {
 		return err
@@ -773,13 +779,56 @@ func cmdGate(ctx context.Context, sub string, args []string) error {
 		if err != nil {
 			return err
 		}
-		return run(ctx, "gate.create", daemon.GateCreateArgs{Run: *runID, Task: *task, Question: *question, Options: splitList(*options), TimeoutMS: ms}, printGate)
+		raw, err := call(ctx, "gate.create", daemon.GateCreateArgs{Run: *runID, Task: *task, Question: *question, Options: splitList(*options), TimeoutMS: ms, Resolver: *resolver})
+		if err != nil {
+			return err
+		}
+		// A daemon from before reserved gates ignores the resolver and makes an open gate.
+		// Seen on a real run: say so loudly, since the caller is about to rely on it.
+		var made store.Gate
+		_ = json.Unmarshal(raw, &made)
+		if made.Resolver != *resolver {
+			return &rpc.Error{Code: "not_reserved", Message: fmt.Sprintf("gate %s was created but is NOT reserved for %s: the running daemon is older than this horch. Anyone can resolve it. Restart the daemon (`horch daemon stop`) and make a new gate.", made.ID, *resolver)}
+		}
+		emit(raw, printGate)
+		return nil
 	case "resolve":
 		return run(ctx, "gate.resolve", daemon.GateResolveArgs{ID: *id, Decision: *decision}, printGate)
 	case "list", "":
 		return run(ctx, "gate.list", daemon.GateListArgs{Run: *runID, All: *all}, printGates)
 	}
 	return usageErr("unknown gate subcommand %q", sub)
+}
+
+// ---------- reserved callers ----------
+
+// cmdCaller reserves a caller name. It edits the config file and writes the token file
+// itself; the daemon reads the config on its next request.
+func cmdCaller(sub string, args []string) error {
+	f := fs("caller " + sub)
+	tokenFile := f.String("token-file", "", "")
+	rotate := f.Bool("rotate", false, "")
+	name, err := parse(f, args)
+	if err != nil {
+		return err
+	}
+	if sub != "reserve" || name == "" || *tokenFile == "" {
+		return usageErr("usage: horch caller reserve NAME --token-file PATH [--rotate]")
+	}
+	path, err := filepath.Abs(*tokenFile)
+	if err != nil {
+		return err
+	}
+	if err := config.ReserveCaller(config.Path(), name, path, *rotate); err != nil {
+		return &rpc.Error{Code: "not_reserved", Message: err.Error()}
+	}
+	if jsonOut {
+		b, _ := json.Marshal(map[string]string{"caller": name, "token_file": path, "config": config.Path()})
+		fmt.Println(string(b))
+		return nil
+	}
+	fmt.Printf("%s is reserved. Its token is in %s; requests as %s need %s set to that path.\n", name, path, name, rpc.TokenFileEnv)
+	return nil
 }
 
 // ---------- schedules ----------

@@ -61,7 +61,7 @@ agents ──► horch ──► $STATE/sessions/<session>/orch.sock ──► d
 | `dispatch_reports` | immutable report-to-dispatch associations, including late notes |
 | `tasks` | spec, deps, status, assignee, attempts, result |
 | `dispatches` | task, pane, status, observed activity, done report, idle/unobserved escalation flags, nudges, outcome |
-| `gates` | task, question, options, decision, timeout |
+| `gates` | task, question, options, decision, who decided, timeout, optional reserved resolver |
 | `workers` | pane, run, agent, launch account/profile/model, worktree, state (`live, released, stopped, abandoned, exited, release_failed`), retained |
 | `schedules`, `schedule_runs` | cron spec, action, history |
 

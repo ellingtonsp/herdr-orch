@@ -103,7 +103,7 @@ func Run(ctx context.Context, o Options) error {
 
 	ops := e.Ops()
 	ops["ping"] = func(context.Context, string, json.RawMessage) (any, error) {
-		return map[string]any{"version": Version, "session": p.Session, "pid": os.Getpid(), "herdr": pong.Version, "protocol": pong.Protocol, "watching": e.WatchSet()}, nil
+		return map[string]any{"version": Version, "session": p.Session, "pid": os.Getpid(), "herdr": pong.Version, "protocol": pong.Protocol, "watching": e.WatchSet(), "reserved_callers": e.ReservedCallers()}, nil
 	}
 	ops["shutdown"] = func(context.Context, string, json.RawMessage) (any, error) {
 		logf("shutdown requested")
@@ -111,7 +111,7 @@ func Run(ctx context.Context, o Options) error {
 		return map[string]any{"pid": os.Getpid()}, nil
 	}
 
-	go serve(ctx, ln, ops, e.Streams(), logf)
+	go serve(ctx, ln, ops, e.Streams(), e.checkCaller, logf)
 	go watchOwnership(ctx, lock, p.Sock, logf, cancel)
 
 	// 3. Rebuild the watch set from the store, then follow herdr.
@@ -217,7 +217,11 @@ func sleep(ctx context.Context, d time.Duration) {
 	}
 }
 
-func serve(ctx context.Context, ln net.Listener, ops map[string]Handler, streams map[string]StreamHandler, logf func(string, ...any)) {
+// callerCheck decides whether a request may use its caller name. proven is true when the
+// name is reserved and the request carried its token.
+type callerCheck func(caller, token string) (proven bool, err error)
+
+func serve(ctx context.Context, ln net.Listener, ops map[string]Handler, streams map[string]StreamHandler, check callerCheck, logf func(string, ...any)) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -228,11 +232,11 @@ func serve(ctx context.Context, ln net.Listener, ops map[string]Handler, streams
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go handle(ctx, conn, ops, streams, logf)
+		go handle(ctx, conn, ops, streams, check, logf)
 	}
 }
 
-func handle(ctx context.Context, conn net.Conn, ops map[string]Handler, streams map[string]StreamHandler, logf func(string, ...any)) {
+func handle(ctx context.Context, conn net.Conn, ops map[string]Handler, streams map[string]StreamHandler, check callerCheck, logf func(string, ...any)) {
 	defer conn.Close()
 	r := bufio.NewReaderSize(conn, 1<<20)
 	line, err := r.ReadBytes('\n')
@@ -241,8 +245,14 @@ func handle(ctx context.Context, conn net.Conn, ops map[string]Handler, streams 
 	}
 	var req rpc.Request
 	resp := rpc.Response{}
+	proven := false
 	if err := json.Unmarshal(line, &req); err != nil {
 		resp.Error = &rpc.Error{Code: "bad_request", Message: err.Error()}
+	} else if proven, err = checkedCaller(check, &req); err != nil {
+		resp.Error = &rpc.Error{Code: "error", Message: err.Error()}
+		if ref, ok := AsRefusal(err); ok {
+			resp.Error = &rpc.Error{Code: ref.Code, Message: ref.Message}
+		}
 	} else if sh, ok := streams[req.Op]; ok {
 		stream(ctx, conn, req, sh, logf)
 		return
@@ -256,11 +266,10 @@ func handle(ctx context.Context, conn net.Conn, ops map[string]Handler, streams 
 			_, _ = conn.Read(buf)
 			cancel()
 		}()
-		caller := req.Caller
-		if caller == "" {
-			caller = "human"
+		if proven {
+			cctx = context.WithValue(cctx, provenCallerKey{}, true)
 		}
-		out, err := h(cctx, caller, req.Args)
+		out, err := h(cctx, req.Caller, req.Args)
 		cancel()
 		if err != nil && ctx.Err() != nil {
 			// Shutting down: drop the connection without an answer so the client knows the
@@ -288,7 +297,7 @@ func handle(ctx context.Context, conn net.Conn, ops map[string]Handler, streams 
 // Serve answers requests on ln with e's ops until ctx ends (tests and embedders; Run does
 // the same with the session lock and herdr subscription around it).
 func Serve(ctx context.Context, ln net.Listener, e *Engine) {
-	serve(ctx, ln, e.Ops(), e.Streams(), e.logf)
+	serve(ctx, ln, e.Ops(), e.Streams(), e.checkCaller, e.logf)
 }
 
 // stream serves a streaming op: one {"ok":true,"result":...} line per item, then a final
@@ -302,9 +311,6 @@ func stream(ctx context.Context, conn net.Conn, req rpc.Request, h StreamHandler
 		cancel()
 	}()
 	caller := req.Caller
-	if caller == "" {
-		caller = "human"
-	}
 	send := func(v any) error {
 		b, err := json.Marshal(v)
 		if err != nil {
@@ -386,4 +392,23 @@ func watchOwnership(ctx context.Context, lock *os.File, sock string, logf func(s
 			return
 		}
 	}
+}
+
+type provenCallerKey struct{}
+
+// provenCaller reports whether the request behind ctx proved a reserved caller name.
+func provenCaller(ctx context.Context) bool {
+	proven, _ := ctx.Value(provenCallerKey{}).(bool)
+	return proven
+}
+
+// checkedCaller names an empty caller "human" and runs check on the request.
+func checkedCaller(check callerCheck, req *rpc.Request) (bool, error) {
+	if req.Caller == "" {
+		req.Caller = "human"
+	}
+	if check == nil {
+		return false, nil
+	}
+	return check(req.Caller, req.Token)
 }

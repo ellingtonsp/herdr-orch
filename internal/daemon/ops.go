@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -1196,12 +1197,17 @@ type GateCreateArgs struct {
 	Question  string   `json:"question"`
 	Options   []string `json:"options,omitempty"`
 	TimeoutMS int64    `json:"timeout_ms,omitempty"`
+	// Resolver reserves the gate for one reserved caller; nobody else can resolve it.
+	Resolver string `json:"resolver,omitempty"`
 }
 
 func (e *Engine) opGateCreate(_ context.Context, caller string, raw json.RawMessage) (any, error) {
 	a, err := decode[GateCreateArgs](raw)
 	if err != nil {
 		return nil, err
+	}
+	if a.Resolver != "" && !slices.Contains(e.ReservedCallers(), a.Resolver) {
+		return nil, refusal("unknown_resolver", "%s is not a reserved caller; reserve it with `horch caller reserve` first", a.Resolver)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1217,7 +1223,7 @@ func (e *Engine) opGateCreate(_ context.Context, caller string, raw json.RawMess
 	if a.TimeoutMS > 0 {
 		timeoutAt = e.st.Now().Add(time.Duration(a.TimeoutMS) * time.Millisecond).UnixMilli()
 	}
-	g, err := e.st.CreateGate(runID, a.Task, a.Question, a.Options, timeoutAt)
+	g, err := e.st.CreateReservedGate(runID, a.Task, a.Question, a.Options, timeoutAt, a.Resolver)
 	if err != nil {
 		return nil, err
 	}
@@ -1239,14 +1245,14 @@ type GateResolveArgs struct {
 	Decision string `json:"decision"`
 }
 
-func (e *Engine) opGateResolve(_ context.Context, caller string, raw json.RawMessage) (any, error) {
+func (e *Engine) opGateResolve(ctx context.Context, caller string, raw json.RawMessage) (any, error) {
 	a, err := decode[GateResolveArgs](raw)
 	if err != nil {
 		return nil, err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	g, ready, err := e.st.ResolveGate(a.ID, a.Decision, caller)
+	g, ready, err := e.st.ResolveGateAs(a.ID, a.Decision, caller, provenCaller(ctx))
 	if err != nil {
 		return nil, err
 	}
