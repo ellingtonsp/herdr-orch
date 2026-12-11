@@ -580,6 +580,10 @@ Releases: bump `version` in `herdr-plugin.toml`, add a `CHANGELOG.md` entry, tag
 The release workflow cross-compiles both binaries for macOS/Linux × amd64/arm64 and attaches
 SHA-256 files, which `scripts/fetch-or-build.sh` verifies at install time.
 
+## Maintainer
+
+herdr-orch is built and maintained by Stephen Ellington, principal of [Parker Ellington](https://parkerellington.com), which designs and builds agentic AI systems for regulated organizations. Write-ups of the orchestration method are at [parkerellington.com](https://parkerellington.com/orchestrated-sdlc/).
+
 ## License
 
 [MIT](LICENSE)
